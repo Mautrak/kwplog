@@ -3438,6 +3438,21 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   const SCAN_READS = ['1A80', '1A81'].concat(Array.from({ length: 26 }, (_, i) => '1A' + hx2(0x86 + i)), ['1800FF00'],
     Array.from({ length: 256 }, (_, i) => '21' + hx2(i)));
   const READ_RULE = /^(18|1A|21)[0-9A-F]{2,10}$/;   // the core's Kwp.read rule, for replies its parser does not take
+  /* How a request is put to a unit: the adapter settings applied after each wake-up, which leaves the 3-byte header with
+   * addresses set. "bare" is the 1-byte header, the format byte alone with the length in it. The rest are the trials for
+   * a unit that answers neither: a length byte after the format byte, and the adapter's receive filters cleared to pass
+   * everything (STFCA, STFAP), since a reply without addresses in its header has nothing for the default filters to
+   * match. */
+  const OPEN = ['STFCA', 'STFAP 00, 00'];
+  const WAYS = {
+    addr: { tr: '', set: (A) => ['ATSH81' + A + 'F1'] },
+    bare: { tr: 'adressiz başlıkla', set: (A) => ['ATSH01' + A + 'F1'] },
+    'length byte': { tr: 'uzunluk baytlı başlıkla', set: (A) => ['ATSH00' + A + 'F1'] },
+    '1-byte header, filters off': { tr: 'adressiz başlıkla, süzgeç kapalı', set: (A) => OPEN.concat(['ATSH01' + A + 'F1']) },
+    'length byte, filters off': { tr: 'uzunluk baytlı başlıkla, süzgeç kapalı', set: (A) => OPEN.concat(['ATSH00' + A + 'F1']) },
+    'addresses, filters off': { tr: 'adresli başlıkla, süzgeç kapalı', set: (A) => OPEN.concat(['ATSH81' + A + 'F1']) },
+  };
+  const TRIALS = ['length byte', '1-byte header, filters off', 'length byte, filters off', 'addresses, filters off'];
   let scan = null;
 
   class GiveUp extends Error {}
@@ -3484,7 +3499,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         } else if (r.k === 'read' && (r.d || /^negative/.test(r.err || ''))) {
           const known = at(r.a);
           known.done.add(r.c);
-          known.header = known.header || (r.h ? 'bare' : 'addr');
+          known.header = known.header || (r.h === 1 ? 'bare' : typeof r.h === 'string' && WAYS[r.h] ? r.h : 'addr');
           if (r.d) known.good = known.good || r.c;
           if (r.d && r.c === '1A80') known.id = known.id || idText(K.unhex(r.d));
         }
@@ -3594,33 +3609,51 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     line({ k: 'recover', how: 'link attached again' });
   }
 
+  // the adapter's receive filters back to their defaults
+  async function closeFilters(elm, line) {
+    for (const command of ['ATAR', 'STFA']) line({ k: 'at', c: command, r: (await elm.exchange(command)).join(' ') });
+  }
+
   /* Every read service a unit answers. A unit that ignores what it does not have looks like one that dropped the
    * session, so after eight silent reads the first read that worked is asked again, and only if that fails too is the
-   * unit woken up again. The header is the one an earlier scan saw the unit answer, else the one its key bytes ask for;
-   * a unit never read before that answers none of the first six reads is asked them again with the other header, and if
-   * that brings nothing either, it is left. Three hangs and the unit is left. */
+   * unit woken up again. The way of asking is the one an earlier scan saw the unit answer, else the header its key bytes
+   * ask for; a unit never read before that answers none of the first six reads is asked them again with the other
+   * header, and if that brings nothing either it is left for the trials (probeUnit). Three hangs and the unit is left. */
   async function readUnit(elm, line, hit, from, span) {
-    const A = hx2(hit.a), kwp = new K.Kwp(elm, { init: [], live: '2101', live_fallback: '2101' });
-    const unit = { a: A, how: hit.how, b: hit.b || '', kw: hit.kw, id: hit.id || '', data: 0, refused: 0, silent: 0, hangs: 0,
-      bare: hit.header ? hit.header === 'bare' : headerless(hit.kw), note: '' };
+    const unit = { a: hx2(hit.a), how: hit.how, b: hit.b || '', kw: hit.kw, id: hit.id || '', data: 0, refused: 0, silent: 0,
+      hangs: 0, way: hit.header && WAYS[hit.header] ? hit.header : headerless(hit.kw) ? 'bare' : 'addr', good: hit.good || '',
+      note: '' };
     scan.found.push(unit);
     drawScan();
+    try {
+      await readInto(elm, line, hit, unit, from, span);
+    } finally {
+      if (/filters off/.test(unit.way) && !scan.stop) await closeFilters(elm, line).catch(() => {});
+    }
+    return unit;
+  }
+
+  async function readInto(elm, line, hit, unit, from, span) {
+    const A = unit.a, kwp = new K.Kwp(elm, { init: [], live: '2101', live_fallback: '2101' });
     const plan = SCAN_READS.filter((command) => !(hit.skip && hit.skip.has(command)));
     if (!plan.length) {
       unit.old = true;
       unit.note = 'hepsi önceki taramalarda okunmuştu';
       return;
     }
-    let good = hit.good || null, quiet = 0, cannot = false;
-    // a wake-up leaves the 3-byte header set; false when the adapter refuses the 1-byte one
-    const header = async () => {
-      if (!unit.bare) return (await elm.exchange('ATSH81' + A + 'F1'), true);
-      if ((await elm.exchange('ATSH01' + A + 'F1')).join(' ').indexOf('?') < 0) return true;
-      line({ k: 'note', a: A, x: 'adapter refused ATSH01' + A + 'F1' });
-      unit.bare = false;
-      cannot = true;
-      await elm.exchange('ATSH81' + A + 'F1');
-      return false;
+    let quiet = 0, cannot = false;
+    // the unit's way, after a wake-up; false when the adapter refuses its header, which leaves the 3-byte one
+    const prepare = async () => {
+      for (const command of WAYS[unit.way].set(A)) {
+        if ((await elm.exchange(command)).join(' ').indexOf('?') < 0) continue;
+        line({ k: 'note', a: A, x: 'adapter refused ' + command });
+        if (!/^ATSH/.test(command) || unit.way === 'addr') continue;
+        unit.way = 'addr';
+        cannot = true;
+        await elm.exchange('ATSH81' + A + 'F1');
+        return false;
+      }
+      return true;
     };
     const wake = async () => {
       let woke;
@@ -3633,14 +3666,14 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         woke = await hit.wake();
       }
       line({ k: 'wake', a: A, r: woke.r || woke.refused });
-      if (woke.up && unit.bare) await header();
+      if (woke.up && unit.way !== 'addr') await prepare();
       return !!woke.up;
     };
     // check: asking again for what answered before, only to learn whether the session still stands
     const read = async (command, check) => {
       let answer;
       try {
-        answer = unit.bare ? await readBare(elm, command, 4000) : await kwp.read(command, 4000);
+        answer = unit.way === 'addr' ? await kwp.read(command, 4000) : await readBare(elm, command, 4000);
       } catch (error) {
         if (!(error instanceof K.ElmTimeout)) throw error;
         answer = { err: 'adapter timeout', hang: true };
@@ -3648,11 +3681,11 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       if (check) line({ k: 'check', a: A, c: command, ok: !!answer.p });
       else {
         const record = { k: 'read', a: A, c: command };
-        if (unit.bare) record.h = 1;
+        if (unit.way !== 'addr') record.h = unit.way === 'bare' ? 1 : unit.way;
         if (answer.p) {
           record.d = K.hex(answer.p);
           unit.data++;
-          good = good || command;
+          unit.good = unit.good || command;
           quiet = 0;
           if (command === '1A80') unit.id = idText(answer.p);
         } else {
@@ -3685,17 +3718,18 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         if (scan.stop) return;
         if (i === 6 && !hit.header && !unit.data && !unit.refused) {
           if (!cannot) {
-            unit.bare = !unit.bare;
-            if (await header()) {
+            unit.way = unit.way === 'bare' ? 'addr' : 'bare';
+            if (await prepare()) {
               line({ k: 'note', a: A, x: 'no answer to the first six reads, asking again with ' +
-                (unit.bare ? 'the 1-byte header' : 'addresses in the header') });
+                (unit.way === 'bare' ? 'the 1-byte header' : 'addresses in the header') });
               for (const again of plan.slice(0, 6)) await read(again);
             }
           }
           if (!unit.data && !unit.refused) {
             const word = keyword(unit.kw);
-            unit.bare = false;
-            unit.note = 'uyandı ama okuma isteklerine cevap vermedi' + (word < 2000 || word > 2031 ?
+            unit.way = 'addr';
+            unit.mute = word >= 2000 && word <= 2031;
+            unit.note = 'uyandı ama okuma isteklerine cevap vermedi' + (!unit.mute ?
               '; anahtar baytları KWP2000 değil, KWP2000 dışında bir dil konuşuyor' : cannot ?
               ', adaptör tek baytlık başlığı göndermiyor' : ', ne adresli ne tek baytlık başlıkla');
             line({ k: 'note', a: A, x: 'woke up but answers no read request' });
@@ -3703,7 +3737,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
           }
         }
         if (quiet >= 8) {
-          if (!good || !(await read(good, true)).p) {
+          if (!unit.good || !(await read(unit.good, true)).p) {
             if (!(await wake())) {
               unit.note = 'okurken bağlantı koptu';
               return;
@@ -3722,11 +3756,74 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     }
   }
 
+  /* A KWP2000 unit that woke up but answered no read request with either header. Each trial wakes it again, sets the
+   * adapter up its own way and asks for the identification; the first that brings an answer reads the unit. If none
+   * does, the open filters are tried on a unit that answers, to tell a unit that keeps quiet from an adapter that drops
+   * everything with its filters cleared. The filters go back to their defaults at the end. */
+  async function probeUnit(elm, line, hit, unit, hits) {
+    const A = unit.a;
+    let works = '', control = null;
+    scanProgress(1, '0x' + A + ': başka başlık ve süzgeç denemeleri');
+    try {
+      for (const way of TRIALS) {
+        if (scan.stop) return;
+        const woke = await hit.wake();
+        if (!woke.up) {
+          line({ k: 'trial', a: A, v: way, err: 'no wake-up: ' + woke.r });
+          continue;
+        }
+        const set = [];
+        for (const command of WAYS[way].set(A)) set.push(command + ' ' + (await elm.exchange(command)).join(' '));
+        const answer = await readBare(elm, '1A80', 4000);
+        line(Object.assign({ k: 'trial', a: A, v: way, set }, answer.p ? { d: K.hex(answer.p) } : { err: answer.err }));
+        if (answer.p) {
+          works = way;
+          break;
+        }
+      }
+      const known = scan.found.filter((u) => u.a !== A && u.good && u.way === 'addr').sort((x, y) => (y.a === '11') - (x.a === '11'))[0];
+      const other = !works && known && hits.find((h) => hx2(h.a) === known.a);
+      if (other && !scan.stop) {
+        const woke = await other.wake();
+        if (woke.up) {
+          for (const command of OPEN) await elm.exchange(command);
+          const answer = await readBare(elm, known.good, 4000);
+          control = { a: known.a, ok: !!answer.p };
+          line(Object.assign({ k: 'control', a: known.a, v: 'addresses, filters off', c: known.good },
+            answer.p ? { d: K.hex(answer.p) } : { err: answer.err }));
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof K.ElmTimeout)) throw error;
+      line({ k: 'note', a: A, x: 'adapter timeout during the trials' });
+      await recover(elm, line);
+    }
+    if (scan.stop) return;
+    await closeFilters(elm, line);
+    if (works) {
+      const at = scan.found.indexOf(unit);
+      scan.found.splice(at, 1);
+      line({ k: 'note', a: A, x: 'answers with ' + works + ', read that way' });
+      const again = await readUnit(elm, line, Object.assign({}, hit, { header: works }), 1, 0);
+      scan.found.splice(scan.found.indexOf(again), 1);
+      scan.found.splice(at, 0, again);   // back in its place in the list
+      return;
+    }
+    unit.note = 'uyandı ama hiçbir başlık ve süzgeç ayarıyla okuma isteklerine cevap vermedi' + (control && !control.ok ?
+      '; süzgeç kapalıyken 0x' + control.a + ' de cevap vermedi, bu denemeler bir şey söylemiyor' : '');
+  }
+
   async function readAll(elm, line, hits, from) {
     hits = hits.slice().sort((x, y) => readRank(x) - readRank(y) || x.a - y.a);
+    const mute = [], share = (1 - from) / hits.length;
     for (const [i, hit] of hits.entries()) {
       if (scan.stop) return;
-      await readUnit(elm, line, hit, from + ((1 - from) * i) / hits.length, (1 - from) / hits.length);
+      const unit = await readUnit(elm, line, hit, from + share * i, share);
+      if (unit.mute) mute.push([hit, unit]);
+    }
+    for (const [hit, unit] of mute) {
+      if (scan.stop) return;
+      await probeUnit(elm, line, hit, unit, hits);
     }
   }
 
@@ -3858,7 +3955,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         '0x' + unit.a + (group ? ' · ' + group[2] + '?' : '') + ' · ' + (unit.how === 'fast' ? 'hızlı uyandırma' : '5 baud, ' + unit.b)));
       row.appendChild(el('div', 'note', [keys ? 'anahtar baytlar ' + keys : '', unit.id ? 'kimlik: ' + unit.id : '',
         unit.data ? unit.data + ' okuma cevaplandı' : !running && shown.mode === 'known' && !unit.note ? 'yeni veri yok' : '',
-        unit.bare ? 'adressiz başlıkla' : '',
+        unit.way ? (WAYS[unit.way] || { tr: '' }).tr : unit.bare ? 'adressiz başlıkla' : '',
         unit.hangs ? 'adaptör ' + unit.hangs + ' kez takıldı' : '', unit.note].filter(Boolean).join(' · ')));
       box.appendChild(row);
     }
