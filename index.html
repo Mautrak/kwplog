@@ -156,6 +156,7 @@
   #scanbox { margin-top: 6px; }
   #scanbox summary { color: var(--dim); }
   .scanmod { margin-top: 8px; }
+  #scanKnown { width: 100%; }
   label { display: block; margin: 10px 0; }
   input[type=text], input[type=number] { display: block; width: 100%; font: inherit; color: var(--fg); background: #0f1319;
     border: 1px solid var(--line); border-radius: 8px; padding: 9px; margin-top: 4px; }
@@ -221,10 +222,13 @@
   <summary>modül taraması</summary>
   <p class="note">Yakıt ibresini ve ışığını gösterge paneli yönetir, motor beyni değil. Bu tarama vLinker’ın bağlı olduğu hatta
     (OBD 7. pin) hangi modüllerin cevap verdiğini bulur ve onlardan okunabilen her şeyi kaydeder. Sadece okuma komutu gönderir.
-    Kontak açık, motor kapalı olsun; tarama sürerken kayıt yapılmaz. Önce hızlı taramayı yap (5–10 dk); gösterge paneli
-    çıkmazsa yavaş taramayı dene (15–20 dk).</p>
+    Kontak açık, motor kapalı olsun; tarama sürerken kayıt yapılmaz ve ekran kilitlenmemeli. Önce hızlı taramayı yap (5–10 dk);
+    gösterge paneli çıkmazsa yavaş taramayı dene (15–20 dk). BULUNANLARI OKU, taramayı tekrarlamadan önceki taramaların bulduğu
+    modülleri okur ve daha önce cevap alınan istekleri atlar.</p>
   <div class="grid2"><button id="scanFast">HIZLI TARAMA</button><button id="scanSlow">YAVAŞ TARAMA</button></div>
+  <button id="scanKnown">BULUNANLARI OKU</button>
   <div class="meter" id="scanMeter" hidden><i></i></div>
+  <div id="scanWarn"></div>
   <div class="note" id="scanState"></div>
   <div id="scanFound"></div>
   <div class="grid2" id="scanOut" hidden><button id="scanSend">GÖNDER</button><button id="scanCopy">KOPYALA</button></div>
@@ -3421,17 +3425,22 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
    * could read by itself has to come from the cluster, and only if the cluster sits on the adapter's K-line (OBD pin 7).
    * The scan finds which control units answer there and how they wake up: the fast scan tries fast init on every
    * address, the slow one 5 baud init on every 7-bit address at 10400 and at 9600 baud. Of each unit that answers it
-   * reads the identification, the fault codes and every local identifier, all through Kwp.read, which refuses any
-   * service but 18, 1A and 21. The report goes out like a recording, one JSON object per line. */
+   * reads the identification, the fault codes and every local identifier, with read services only (18, 1A, 21). "Read
+   * the found ones" goes back to the units earlier scans found, without the sweep, and asks only what got no answer.
+   * The report goes out like a recording, one JSON object per line. */
   const SCAN_GUESS = [[0x10, 0x17, 'motor'], [0x18, 0x1f, 'şanzıman'], [0x28, 0x2f, 'fren / ABS'], [0x30, 0x37, 'direksiyon'],
     [0x40, 0x57, 'gövde'], [0x58, 0x5f, 'hava yastığı'], [0x60, 0x6f, 'gösterge'], [0x80, 0x8f, 'radyo'], [0x98, 0x9f, 'klima'],
     [0xc0, 0xc7, 'güvenlik']];
   const SCAN_END = { done: 'bitti', user: 'durduruldu', link_lost: 'bağlantı koptu', error: 'hata ile bitti' };
+  const SCAN_MODE = { fast: 'hızlı tarama', slow: 'yavaş tarama', known: 'bulunanları okuma' };
   const hx2 = (n) => n.toString(16).toUpperCase().padStart(2, '0');
   // identification and its index, fault codes, then every local identifier
   const SCAN_READS = ['1A80', '1A81'].concat(Array.from({ length: 26 }, (_, i) => '1A' + hx2(0x86 + i)), ['1800FF00'],
     Array.from({ length: 256 }, (_, i) => '21' + hx2(i)));
+  const READ_RULE = /^(18|1A|21)[0-9A-F]{2,10}$/;   // the core's Kwp.read rule, for replies its parser does not take
   let scan = null;
+
+  class GiveUp extends Error {}
 
   function scansStored() {
     try {
@@ -3454,6 +3463,38 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     }
   }
 
+  /* The units stored scans found, the instrument cluster candidate first and the engine last, and per address what is
+   * already known: the requests that got an answer, data or a refusal, one that gave data, the header the unit took and
+   * its identity. */
+  function knownUnits() {
+    const units = new Map(), seen = new Map();
+    const at = (a) => {
+      if (!seen.has(a)) seen.set(a, { done: new Set(), good: '', header: '', id: '' });
+      return seen.get(a);
+    };
+    for (const stored of scansStored()) {
+      for (const text of String(stored.text || '').split('\n')) {
+        let r;
+        try {
+          r = JSON.parse(text);
+        } catch (error) { continue; }
+        if ((r.k === 'fast' || r.k === 'slow') && r.kw) {
+          const key = r.k + ':' + r.a + ':' + (r.b || '');
+          if (!units.has(key)) units.set(key, { a: parseInt(r.a, 16), how: r.k, b: r.b || '', kw: r.kw });
+        } else if (r.k === 'read' && (r.d || /^negative/.test(r.err || ''))) {
+          const known = at(r.a);
+          known.done.add(r.c);
+          known.header = known.header || (r.h ? 'bare' : 'addr');
+          if (r.d) known.good = known.good || r.c;
+          if (r.d && r.c === '1A80') known.id = known.id || idText(K.unhex(r.d));
+        }
+      }
+    }
+    return { units: Array.from(units.values()).sort((x, y) => readRank(x) - readRank(y) || x.a - y.a), seen };
+  }
+
+  const readRank = (unit) => (unit.a === 0xc0 ? 0 : unit.a === 0x11 ? 2 : 1);
+
   /* Printable runs in an identification reply: part numbers, software and hardware names. */
   function idText(p) {
     return (String.fromCharCode.apply(null, Array.from(p.subarray(2))).match(/[\x20-\x7e]{3,}/g) || [])
@@ -3463,6 +3504,31 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   function scanProgress(share, text) {
     $('scanMeter').firstChild.style.width = Math.round(share * 100) + '%';
     $('scanState').textContent = text;
+  }
+
+  /* What a KWP2000 frame carries, whatever its header: 1 byte (format only), 2 (format and length), 3 (with target and
+   * source) or 4. The core's parser takes the 3-byte form only. */
+  function kwpPayload(frame) {
+    const short = frame[0] & 0x3f;
+    let at = frame[0] & 0xc0 ? 3 : 1;
+    const length = short || frame[at++];
+    return frame.length >= at + length + 1 ? frame.subarray(at, at + length) : null;
+  }
+
+  /* A read sent with the 1-byte header, for units whose key bytes say they take no addresses in the header. */
+  async function readBare(elm, command, timeout) {
+    if (!READ_RULE.test(command)) throw new Error('refused, not a read service: ' + command);
+    const service = parseInt(command.slice(0, 2), 16), lines = await elm.exchange(command, timeout), msgs = [];
+    for (const text of lines) {
+      const compact = text.replace(/\s+/g, '').toUpperCase();
+      if (!/^[0-9A-F]+$/.test(compact) || compact.length % 2 || compact.length < 4) continue;
+      const p = kwpPayload(K.unhex(compact));
+      if (p && !(p.length >= 3 && p[0] === 0x7f && p[2] === 0x78)) msgs.push(p);
+    }
+    const good = msgs.find((p) => p[0] === service + 0x40);
+    if (good) return { p: good };
+    const refusal = msgs.find((p) => p[0] === 0x7f && p[1] === service);
+    return { err: refusal ? 'negative ' + K.hex(refusal.subarray(2, 3)) : lines.join('; ') || 'no reply' };
   }
 
   async function wakeFast(elm, a) {
@@ -3484,79 +3550,180 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     return { r, up, kw: up ? (await elm.exchange('ATKW')).join(' ') : '' };
   }
 
+  /* Key bytes as the adapter prints them ("1:E5 2:8F"), as the keyword they make: KWP2000 units give 2000 to 2031. */
+  function keyword(kw) {
+    const m = /1:([0-9A-F]{2})\s+2:([0-9A-F]{2})/i.exec(kw || '');
+    return m ? ((parseInt(m[2], 16) & 0x7f) << 7) | (parseInt(m[1], 16) & 0x7f) : 0;
+  }
+
+  /* In key byte 1, bit 2 says the unit takes the 1-byte header and bit 3 that it takes target and source addresses in
+   * the header (ISO 14230-2): with the first and not the second it wants the format byte alone, which also carries the
+   * length. */
+  function headerless(kw) {
+    const word = keyword(kw);
+    return word >= 2000 && word <= 2031 && (word & 0x04) !== 0 && (word & 0x08) === 0;
+  }
+
+  /* A wake-up that also sets the protocol, so it still works after the adapter was set up again. */
+  function hitOf(elm, unit, skip) {
+    const baud = unit.b === '9600' ? '96' : '10';
+    return Object.assign({}, unit, { skip, wake: async () => {
+      await elm.exchange(unit.how === 'fast' ? 'ATSP5' : 'ATSP4');
+      await elm.exchange('ATKW0');
+      return unit.how === 'fast' ? wakeFast(elm, unit.a) : wakeSlow(elm, unit.a, baud);
+    } });
+  }
+
+  const scanSeconds = () => Math.round((Date.now() - scan.t0) / 1000);
+
+  /* After a read the adapter never finished: if it no longer answers either, the link is attached again and the
+   * adapter set up from scratch, as the recorder does after a drop. The read that hung is not asked again. */
+  async function recover(elm, line) {
+    try {
+      await elm.exchange('ATI', 3000);
+      line({ k: 'recover', how: 'adapter answered' });
+      return;
+    } catch (error) {
+      if (!(error instanceof K.ElmTimeout)) throw error;
+    }
+    ble.close();
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await ble.attach();
+    elm.revive();
+    await elm.setup();
+    line({ k: 'recover', how: 'link attached again' });
+  }
+
   /* Every read service a unit answers. A unit that ignores what it does not have looks like one that dropped the
    * session, so after eight silent reads the first read that worked is asked again, and only if that fails too is the
-   * unit woken up again. One that woke up but answers none of the first six reads speaks something other than KWP2000. */
+   * unit woken up again. The header is the one an earlier scan saw the unit answer, else the one its key bytes ask for;
+   * a unit never read before that answers none of the first six reads is asked them again with the other header, and if
+   * that brings nothing either, it is left. Three hangs and the unit is left. */
   async function readUnit(elm, line, hit, from, span) {
     const A = hx2(hit.a), kwp = new K.Kwp(elm, { init: [], live: '2101', live_fallback: '2101' });
-    const unit = { a: A, how: hit.how, b: hit.b || '', kw: hit.kw, id: '', data: 0, refused: 0, silent: 0, note: '' };
+    const unit = { a: A, how: hit.how, b: hit.b || '', kw: hit.kw, id: hit.id || '', data: 0, refused: 0, silent: 0, hangs: 0,
+      bare: hit.header ? hit.header === 'bare' : headerless(hit.kw), note: '' };
     scan.found.push(unit);
     drawScan();
-    let woke = await hit.wake();
-    line({ k: 'wake', a: A, r: woke.r || woke.refused });
-    if (!woke.up) {
-      unit.note = 'ikinci kez uyanmadı';
+    const plan = SCAN_READS.filter((command) => !(hit.skip && hit.skip.has(command)));
+    if (!plan.length) {
+      unit.old = true;
+      unit.note = 'hepsi önceki taramalarda okunmuştu';
       return;
     }
-    let good = null, quiet = 0;
+    let good = hit.good || null, quiet = 0, cannot = false;
+    // a wake-up leaves the 3-byte header set; false when the adapter refuses the 1-byte one
+    const header = async () => {
+      if (!unit.bare) return (await elm.exchange('ATSH81' + A + 'F1'), true);
+      if ((await elm.exchange('ATSH01' + A + 'F1')).join(' ').indexOf('?') < 0) return true;
+      line({ k: 'note', a: A, x: 'adapter refused ATSH01' + A + 'F1' });
+      unit.bare = false;
+      cannot = true;
+      await elm.exchange('ATSH81' + A + 'F1');
+      return false;
+    };
+    const wake = async () => {
+      let woke;
+      try {
+        woke = await hit.wake();
+      } catch (error) {
+        if (!(error instanceof K.ElmTimeout)) throw error;
+        if (++unit.hangs >= 3) throw new GiveUp('adaptör üç kez takıldı, bu modül bırakıldı');
+        await recover(elm, line);
+        woke = await hit.wake();
+      }
+      line({ k: 'wake', a: A, r: woke.r || woke.refused });
+      if (woke.up && unit.bare) await header();
+      return !!woke.up;
+    };
     // check: asking again for what answered before, only to learn whether the session still stands
     const read = async (command, check) => {
       let answer;
       try {
-        answer = await kwp.read(command, 4000);
+        answer = unit.bare ? await readBare(elm, command, 4000) : await kwp.read(command, 4000);
       } catch (error) {
         if (!(error instanceof K.ElmTimeout)) throw error;
-        answer = { err: 'adapter timeout' };
+        answer = { err: 'adapter timeout', hang: true };
       }
-      if (check) {
-        line({ k: 'check', a: A, c: command, ok: !!answer.p });
-        return answer;
-      }
-      const record = { k: 'read', a: A, c: command };
-      if (answer.p) {
-        record.d = K.hex(answer.p);
-        unit.data++;
-        good = good || command;
-        quiet = 0;
-      } else {
-        record.err = answer.err;
-        if (/^negative/.test(answer.err)) {
-          unit.refused++;
+      if (check) line({ k: 'check', a: A, c: command, ok: !!answer.p });
+      else {
+        const record = { k: 'read', a: A, c: command };
+        if (unit.bare) record.h = 1;
+        if (answer.p) {
+          record.d = K.hex(answer.p);
+          unit.data++;
+          good = good || command;
           quiet = 0;
+          if (command === '1A80') unit.id = idText(answer.p);
         } else {
-          unit.silent++;
-          quiet++;
+          record.err = answer.err;
+          if (/^negative/.test(answer.err)) {
+            unit.refused++;
+            quiet = 0;
+          } else {
+            unit.silent++;
+            quiet++;
+          }
         }
+        line(record);
       }
-      line(record);
+      if (answer.hang) {
+        line({ k: 'hang', a: A, c: command, s: scanSeconds() });
+        if (++unit.hangs >= 3) throw new GiveUp('adaptör üç kez takıldı, bu modül bırakıldı');
+        await recover(elm, line);
+        if (!(await wake())) throw new GiveUp('takılmadan sonra uyanmadı');
+        quiet = 0;
+      }
       return answer;
     };
-    for (const [i, command] of SCAN_READS.entries()) {
-      if (scan.stop) return;
-      if (i === 6 && !unit.data && !unit.refused) {
-        unit.note = 'uyandı ama okuma isteklerine cevap vermedi, KWP2000 dışında bir dil konuşuyor';
-        line({ k: 'note', a: A, x: 'woke up but answers no read request' });
+    try {
+      if (!(await wake())) {
+        unit.note = 'ikinci kez uyanmadı';
         return;
       }
-      if (quiet >= 8) {
-        if (!good || !(await read(good, true)).p) {
-          woke = await hit.wake();
-          line({ k: 'wake', a: A, r: woke.r || woke.refused });
-          if (!woke.up) {
-            unit.note = 'okurken bağlantı koptu';
+      for (const [i, command] of plan.entries()) {
+        if (scan.stop) return;
+        if (i === 6 && !hit.header && !unit.data && !unit.refused) {
+          if (!cannot) {
+            unit.bare = !unit.bare;
+            if (await header()) {
+              line({ k: 'note', a: A, x: 'no answer to the first six reads, asking again with ' +
+                (unit.bare ? 'the 1-byte header' : 'addresses in the header') });
+              for (const again of plan.slice(0, 6)) await read(again);
+            }
+          }
+          if (!unit.data && !unit.refused) {
+            const word = keyword(unit.kw);
+            unit.bare = false;
+            unit.note = 'uyandı ama okuma isteklerine cevap vermedi' + (word < 2000 || word > 2031 ?
+              '; anahtar baytları KWP2000 değil, KWP2000 dışında bir dil konuşuyor' : cannot ?
+              ', adaptör tek baytlık başlığı göndermiyor' : ', ne adresli ne tek baytlık başlıkla');
+            line({ k: 'note', a: A, x: 'woke up but answers no read request' });
             return;
           }
         }
-        quiet = 0;
+        if (quiet >= 8) {
+          if (!good || !(await read(good, true)).p) {
+            if (!(await wake())) {
+              unit.note = 'okurken bağlantı koptu';
+              return;
+            }
+          }
+          quiet = 0;
+        }
+        await read(command);
+        scanProgress(from + (span * (i + 1)) / plan.length, '0x' + A + ' okunuyor: ' + command + ' · ' + unit.data + ' veri');
+        if (i % 32 === 31) scanSave();
       }
-      const answer = await read(command);
-      if (command === '1A80' && answer.p) unit.id = idText(answer.p);
-      scanProgress(from + (span * (i + 1)) / SCAN_READS.length, '0x' + A + ' okunuyor: ' + command + ' · ' + unit.data + ' veri');
-      if (i % 32 === 31) scanSave();
+    } catch (error) {
+      if (!(error instanceof GiveUp)) throw error;
+      unit.note = error.message;
+      line({ k: 'note', a: A, x: 'left after hangs or a failed wake-up' });
     }
   }
 
   async function readAll(elm, line, hits, from) {
+    hits = hits.slice().sort((x, y) => readRank(x) - readRank(y) || x.a - y.a);
     for (const [i, hit] of hits.entries()) {
       if (scan.stop) return;
       await readUnit(elm, line, hit, from + ((1 - from) * i) / hits.length, (1 - from) / hits.length);
@@ -3574,7 +3741,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       const woke = await wakeFast(elm, a);
       line(woke.up ? { k: 'fast', a: hx2(a), r: woke.r, kw: woke.kw } : { k: 'fast', a: hx2(a), r: woke.r });
       scan.probes++;
-      if (woke.up) hits.push({ a, how: 'fast', kw: woke.kw, wake: () => wakeFast(elm, a) });
+      if (woke.up) hits.push(hitOf(elm, { a, how: 'fast', b: '', kw: woke.kw }, null));
       scanProgress(((i + 1) / addresses.length) * 0.4, 'hızlı uyandırma 0x' + hx2(a) + ' · cevap veren: ' + answering(hits));
       if (i % 16 === 15) scanSave();
     }
@@ -3597,13 +3764,23 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         }
         line(woke.up ? { k: 'slow', a: hx2(a), b: rate, r: woke.r, kw: woke.kw } : { k: 'slow', a: hx2(a), b: rate, r: woke.r });
         scan.probes++;
-        if (woke.up) hits.push({ a, how: 'slow', b: rate, kw: woke.kw, wake: () => wakeSlow(elm, a, baud) });
+        if (woke.up) hits.push(hitOf(elm, { a, how: 'slow', b: rate, kw: woke.kw }, null));
         scanProgress(((j * 0x80 + a + 1) / (2 * 0x80)) * 0.6, '5 baud uyandırma, ' + rate + ' · 0x' + hx2(a) + ' · cevap veren: ' +
           answering(hits));
         if (a % 16 === 15) scanSave();
       }
     }
     await readAll(elm, line, hits, 0.6);
+  }
+
+  async function scanKnown(elm, line) {
+    const { units, seen } = knownUnits();
+    line({ k: 'plan', units: units.map((u) => u.how + ' ' + hx2(u.a) + (u.b ? ' ' + u.b : '')) });
+    await readAll(elm, line, units.map((u) => {
+      const known = seen.get(hx2(u.a));
+      return hitOf(elm, known ? Object.assign({}, u, { header: known.header, good: known.good, id: known.id }) : u,
+        known ? known.done : null);
+    }), 0);
   }
 
   async function runScan(mode) {
@@ -3620,11 +3797,13 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     const wall = new Date(), st = fuelNow();
     scan = { mode, sid: 'scan-' + K.stamp(wall), t0: wall.getTime(), lines: [], found: [], probes: 0, stop: false, end: '', note: '' };
     const line = (record) => scan.lines.push(JSON.stringify(record));
+    drawScan();
     // the tank as the page estimates it, so scans made at different levels can be lined up against a byte
     line({ k: 'h', f: 'kwplog-scan/1', sid: scan.sid, t0: wall.toISOString(), tzo: -wall.getTimezoneOffset(), mode,
       app: CONFIG.build, dev: ble.name, ua: navigator.userAgent.slice(0, 120),
       fuel: { level: st.anchor ? Math.round(st.level * 10) / 10 : null, lamp: st.lamp ? st.lamp.stage : 0 } });
-    keepAwake();
+    await keepAwake();
+    if (!lock) line({ k: 'note', x: 'no screen wake lock' });
     drawScan();
     tail('modül taraması: ' + ble.name);
     const elm = new K.Elm(ble, { now: () => performance.now() });
@@ -3632,7 +3811,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     try {
       const info = await elm.setup();
       line({ k: 'adapter', banner: info.banner, id: info.id, chip: info.chip, v: await elm.voltage() });
-      await (mode === 'fast' ? scanFast(elm, line) : scanSlow(elm, line));
+      await (mode === 'fast' ? scanFast(elm, line) : mode === 'slow' ? scanSlow(elm, line) : scanKnown(elm, line));
       scan.end = scan.stop ? 'user' : 'done';
     } catch (error) {
       scan.end = scan.stop ? 'user' : error instanceof K.LinkLost ? 'link_lost' : 'error';
@@ -3645,17 +3824,21 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     const done = scan;
     scan = null;
     drawScan();
-    flash('Tarama ' + SCAN_END[done.end] + ': ' + done.found.length + ' modül' + (done.note ? ' · ' + done.note : ''), done.end !== 'done');
+    flash(SCAN_MODE[done.mode] + ' ' + SCAN_END[done.end] + ': ' + done.found.length + ' modül' + (done.note ? ' · ' + done.note : ''),
+      done.end !== 'done');
   }
 
   function drawScan() {
-    const running = !!scan, shown = scan || scansStored()[0];
-    for (const [id, mode, label] of [['scanFast', 'fast', 'HIZLI TARAMA'], ['scanSlow', 'slow', 'YAVAŞ TARAMA']]) {
+    const running = !!scan, shown = scan || scansStored()[0], known = knownUnits().units;
+    for (const [id, mode, label] of [['scanFast', 'fast', 'HIZLI TARAMA'], ['scanSlow', 'slow', 'YAVAŞ TARAMA'],
+      ['scanKnown', 'known', 'BULUNANLARI OKU' + (known.length ? ' · ' + known.map((u) => '0x' + hx2(u.a)).join(' ') : '')]]) {
       $(id).textContent = running && scan.mode === mode ? 'TARAMAYI DURDUR' : label;
-      $(id).disabled = running && scan.mode !== mode;
+      $(id).disabled = running ? scan.mode !== mode : mode === 'known' && !known.length;
     }
     $('scanMeter').hidden = !running;
     $('scanOut').hidden = running || !shown;
+    $('scanWarn').textContent = '';
+    if (running && !lock) $('scanWarn').appendChild(mark('warning', '▲', 'ekran açık kalmıyor: tarama bitene kadar telefonu kilitleme'));
     const box = $('scanFound');
     box.textContent = '';
     if (!shown) {
@@ -3663,22 +3846,26 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       return;
     }
     if (!running) {
-      $('scanState').textContent = day(shown.t0) + ' ' + clock(shown.t0) + ' · ' + (shown.mode === 'fast' ? 'hızlı' : 'yavaş') +
-        ' tarama ' + (SCAN_END[shown.end] || 'yarım kaldı') + ' · ' + shown.probes + ' deneme, ' + shown.found.length + ' modül';
+      $('scanState').textContent = day(shown.t0) + ' ' + clock(shown.t0) + ' · ' + (SCAN_MODE[shown.mode] || shown.mode) + ' ' +
+        (SCAN_END[shown.end] || 'yarım kaldı') + ' · ' + (shown.mode === 'known' ? '' : shown.probes + ' deneme, ') +
+        shown.found.length + ' modül';
     }
     for (const unit of shown.found) {
       const a = parseInt(unit.a, 16), group = unit.how === 'fast' ? SCAN_GUESS.find(([lo, hi]) => a >= lo && a <= hi) : null;
       const row = el('div', 'scanmod'), keys = (unit.kw || '').replace(/[12]:/g, '').trim();
-      row.appendChild(mark(unit.data ? 'good' : unit.note ? 'warning' : '', unit.data ? '●' : '▲',
+      const trouble = unit.note && !unit.old;
+      row.appendChild(mark(unit.data ? 'good' : trouble ? 'warning' : '', unit.data || unit.old ? '●' : trouble ? '▲' : '○',
         '0x' + unit.a + (group ? ' · ' + group[2] + '?' : '') + ' · ' + (unit.how === 'fast' ? 'hızlı uyandırma' : '5 baud, ' + unit.b)));
       row.appendChild(el('div', 'note', [keys ? 'anahtar baytlar ' + keys : '', unit.id ? 'kimlik: ' + unit.id : '',
-        unit.data ? unit.data + ' okuma cevaplandı' : '', unit.note].filter(Boolean).join(' · ')));
+        unit.data ? unit.data + ' okuma cevaplandı' : !running && shown.mode === 'known' && !unit.note ? 'yeni veri yok' : '',
+        unit.bare ? 'adressiz başlıkla' : '',
+        unit.hangs ? 'adaptör ' + unit.hangs + ' kez takıldı' : '', unit.note].filter(Boolean).join(' · ')));
       box.appendChild(row);
     }
     if (!running && !shown.found.length) box.appendChild(el('div', 'note', 'Hiçbir modül cevap vermedi. Kontak kapalıysa hiçbiri vermez.'));
   }
 
-  for (const [id, mode] of [['scanFast', 'fast'], ['scanSlow', 'slow']]) {
+  for (const [id, mode] of [['scanFast', 'fast'], ['scanSlow', 'slow'], ['scanKnown', 'known']]) {
     $(id).onclick = () => {
       if (scan) {
         scan.stop = true;
@@ -3741,8 +3928,10 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
 
   document.addEventListener('visibilitychange', () => {
     if (recorder) recorder.note(document.hidden ? 'hidden' : 'visible');
+    // a locked phone stops the page: the scan report says when, to tell that apart from an adapter that hangs
+    if (scan) scan.lines.push(JSON.stringify({ k: 'page', x: document.hidden ? 'hidden' : 'visible', s: scanSeconds() }));
     if (document.hidden) flush();
-    else keepAwake();
+    else keepAwake().then(() => { if (scan) drawScan(); });
   });
   window.addEventListener('pagehide', () => { flush(); });
   setInterval(() => {
