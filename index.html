@@ -153,6 +153,9 @@
 
   #settings { margin-top: 18px; }
   #settings summary { color: var(--dim); }
+  #scanbox { margin-top: 6px; }
+  #scanbox summary { color: var(--dim); }
+  .scanmod { margin-top: 8px; }
   label { display: block; margin: 10px 0; }
   input[type=text], input[type=number] { display: block; width: 100%; font: inherit; color: var(--fg); background: #0f1319;
     border: 1px solid var(--line); border-radius: 8px; padding: 9px; margin-top: 4px; }
@@ -213,6 +216,18 @@
   <label>özel BLE düzeni: servis,bildirim,yazma (boşsa bilinenler denenir)<input type="text" id="optLayout" placeholder="fff0,fff1,fff2" autocapitalize="off" autocorrect="off"></label>
   <label>canlı aktarım adresi (https, boşsa kapalı)<input type="text" id="optSink" placeholder="https://..." autocapitalize="off" autocorrect="off"></label>
   <button id="demo">DENEME MODU (arabasız)</button>
+</details>
+<details id="scanbox">
+  <summary>modül taraması</summary>
+  <p class="note">Yakıt ibresini ve ışığını gösterge paneli yönetir, motor beyni değil. Bu tarama vLinker’ın bağlı olduğu hatta
+    (OBD 7. pin) hangi modüllerin cevap verdiğini bulur ve onlardan okunabilen her şeyi kaydeder. Sadece okuma komutu gönderir.
+    Kontak açık, motor kapalı olsun; tarama sürerken kayıt yapılmaz. Önce hızlı taramayı yap (5–10 dk); gösterge paneli
+    çıkmazsa yavaş taramayı dene (15–20 dk).</p>
+  <div class="grid2"><button id="scanFast">HIZLI TARAMA</button><button id="scanSlow">YAVAŞ TARAMA</button></div>
+  <div class="meter" id="scanMeter" hidden><i></i></div>
+  <div class="note" id="scanState"></div>
+  <div id="scanFound"></div>
+  <div class="grid2" id="scanOut" hidden><button id="scanSend">GÖNDER</button><button id="scanCopy">KOPYALA</button></div>
 </details>
 <pre id="tail"></pre>
 
@@ -2888,6 +2903,10 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   }
 
   $('go').onclick = async () => {
+    if (scan) {
+      flash('Modül taraması sürüyor, önce onu durdur', true);
+      return;
+    }
     if (recorder) {
       stopping = true;
       recorder.stop();
@@ -2902,7 +2921,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       setState('idle');
     }
   };
-  $('demo').onclick = () => { if (!recorder) start(true).catch((error) => tail(String(error))); };
+  $('demo').onclick = () => { if (!recorder && !scan) start(true).catch((error) => tail(String(error))); };
 
   for (const [name, text] of CONFIG.profile.markers.concat([['note', 'NOT YAZ']])) {
     const button = el('button', '', text);
@@ -3396,6 +3415,310 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     watch = null;
   }
 
+  // ---------------------------------------------------------------- module scan
+
+  /* The fuel gauge and its warning light are the instrument cluster's, not the engine ECU's, so a tank level the page
+   * could read by itself has to come from the cluster, and only if the cluster sits on the adapter's K-line (OBD pin 7).
+   * The scan finds which control units answer there and how they wake up: the fast scan tries fast init on every
+   * address, the slow one 5 baud init on every 7-bit address at 10400 and at 9600 baud. Of each unit that answers it
+   * reads the identification, the fault codes and every local identifier, all through Kwp.read, which refuses any
+   * service but 18, 1A and 21. The report goes out like a recording, one JSON object per line. */
+  const SCAN_GUESS = [[0x10, 0x17, 'motor'], [0x18, 0x1f, 'şanzıman'], [0x28, 0x2f, 'fren / ABS'], [0x30, 0x37, 'direksiyon'],
+    [0x40, 0x57, 'gövde'], [0x58, 0x5f, 'hava yastığı'], [0x60, 0x6f, 'gösterge'], [0x80, 0x8f, 'radyo'], [0x98, 0x9f, 'klima'],
+    [0xc0, 0xc7, 'güvenlik']];
+  const SCAN_END = { done: 'bitti', user: 'durduruldu', link_lost: 'bağlantı koptu', error: 'hata ile bitti' };
+  const hx2 = (n) => n.toString(16).toUpperCase().padStart(2, '0');
+  // identification and its index, fault codes, then every local identifier
+  const SCAN_READS = ['1A80', '1A81'].concat(Array.from({ length: 26 }, (_, i) => '1A' + hx2(0x86 + i)), ['1800FF00'],
+    Array.from({ length: 256 }, (_, i) => '21' + hx2(i)));
+  let scan = null;
+
+  function scansStored() {
+    try {
+      const list = JSON.parse(localStorage.getItem('kwplog.scans') || '[]');
+      return Array.isArray(list) ? list : [];
+    } catch (error) { return []; }
+  }
+
+  /* The last three scans, the newest first; older ones give way when storage runs out. */
+  function scanSave() {
+    let list = scansStored().filter((s) => s.sid !== scan.sid);
+    list.unshift({ sid: scan.sid, t0: scan.t0, mode: scan.mode, probes: scan.probes, found: scan.found, end: scan.end,
+      text: scan.lines.join('\n') + '\n' });
+    list = list.slice(0, 3);
+    while (list.length) {
+      try {
+        localStorage.setItem('kwplog.scans', JSON.stringify(list));
+        return;
+      } catch (error) { list.pop(); }
+    }
+  }
+
+  /* Printable runs in an identification reply: part numbers, software and hardware names. */
+  function idText(p) {
+    return (String.fromCharCode.apply(null, Array.from(p.subarray(2))).match(/[\x20-\x7e]{3,}/g) || [])
+      .map((run) => run.trim()).filter(Boolean).join(' ');
+  }
+
+  function scanProgress(share, text) {
+    $('scanMeter').firstChild.style.width = Math.round(share * 100) + '%';
+    $('scanState').textContent = text;
+  }
+
+  async function wakeFast(elm, a) {
+    await elm.exchange('ATSH81' + hx2(a) + 'F1');
+    await elm.exchange('ATWM81' + hx2(a) + 'F13E');
+    const r = (await elm.exchange('ATFI', 8000)).join(' ');
+    const up = /OK/.test(r) && !/ERROR/.test(r);
+    return { r, up, kw: up ? (await elm.exchange('ATKW')).join(' ') : '' };
+  }
+
+  /* 5 baud init. A command the adapter refuses means it cannot do this at all, or not at this baud rate. */
+  async function wakeSlow(elm, a, baud) {
+    for (const command of ['ATIB' + baud, 'ATIIA' + hx2(a), 'ATSH81' + hx2(a) + 'F1', 'ATWM81' + hx2(a) + 'F13E']) {
+      if ((await elm.exchange(command)).join(' ').indexOf('?') >= 0) return { refused: command };
+    }
+    const r = (await elm.exchange('ATSI', 10000)).join(' ');
+    if (r.indexOf('?') >= 0) return { refused: 'ATSI' };
+    const up = /OK/.test(r) && !/ERROR/.test(r);
+    return { r, up, kw: up ? (await elm.exchange('ATKW')).join(' ') : '' };
+  }
+
+  /* Every read service a unit answers. A unit that ignores what it does not have looks like one that dropped the
+   * session, so after eight silent reads the first read that worked is asked again, and only if that fails too is the
+   * unit woken up again. One that woke up but answers none of the first six reads speaks something other than KWP2000. */
+  async function readUnit(elm, line, hit, from, span) {
+    const A = hx2(hit.a), kwp = new K.Kwp(elm, { init: [], live: '2101', live_fallback: '2101' });
+    const unit = { a: A, how: hit.how, b: hit.b || '', kw: hit.kw, id: '', data: 0, refused: 0, silent: 0, note: '' };
+    scan.found.push(unit);
+    drawScan();
+    let woke = await hit.wake();
+    line({ k: 'wake', a: A, r: woke.r || woke.refused });
+    if (!woke.up) {
+      unit.note = 'ikinci kez uyanmadı';
+      return;
+    }
+    let good = null, quiet = 0;
+    // check: asking again for what answered before, only to learn whether the session still stands
+    const read = async (command, check) => {
+      let answer;
+      try {
+        answer = await kwp.read(command, 4000);
+      } catch (error) {
+        if (!(error instanceof K.ElmTimeout)) throw error;
+        answer = { err: 'adapter timeout' };
+      }
+      if (check) {
+        line({ k: 'check', a: A, c: command, ok: !!answer.p });
+        return answer;
+      }
+      const record = { k: 'read', a: A, c: command };
+      if (answer.p) {
+        record.d = K.hex(answer.p);
+        unit.data++;
+        good = good || command;
+        quiet = 0;
+      } else {
+        record.err = answer.err;
+        if (/^negative/.test(answer.err)) {
+          unit.refused++;
+          quiet = 0;
+        } else {
+          unit.silent++;
+          quiet++;
+        }
+      }
+      line(record);
+      return answer;
+    };
+    for (const [i, command] of SCAN_READS.entries()) {
+      if (scan.stop) return;
+      if (i === 6 && !unit.data && !unit.refused) {
+        unit.note = 'uyandı ama okuma isteklerine cevap vermedi, KWP2000 dışında bir dil konuşuyor';
+        line({ k: 'note', a: A, x: 'woke up but answers no read request' });
+        return;
+      }
+      if (quiet >= 8) {
+        if (!good || !(await read(good, true)).p) {
+          woke = await hit.wake();
+          line({ k: 'wake', a: A, r: woke.r || woke.refused });
+          if (!woke.up) {
+            unit.note = 'okurken bağlantı koptu';
+            return;
+          }
+        }
+        quiet = 0;
+      }
+      const answer = await read(command);
+      if (command === '1A80' && answer.p) unit.id = idText(answer.p);
+      scanProgress(from + (span * (i + 1)) / SCAN_READS.length, '0x' + A + ' okunuyor: ' + command + ' · ' + unit.data + ' veri');
+      if (i % 32 === 31) scanSave();
+    }
+  }
+
+  async function readAll(elm, line, hits, from) {
+    for (const [i, hit] of hits.entries()) {
+      if (scan.stop) return;
+      await readUnit(elm, line, hit, from + ((1 - from) * i) / hits.length, (1 - from) / hits.length);
+    }
+  }
+
+  const answering = (hits) => hits.map((hit) => '0x' + hx2(hit.a)).join(' ') || 'yok';
+
+  async function scanFast(elm, line) {
+    await elm.exchange('ATSP5');
+    await elm.exchange('ATKW0');
+    const hits = [], addresses = Array.from({ length: 256 }, (_, a) => a).filter((a) => a !== 0xf1);
+    for (const [i, a] of addresses.entries()) {
+      if (scan.stop) return;
+      const woke = await wakeFast(elm, a);
+      line(woke.up ? { k: 'fast', a: hx2(a), r: woke.r, kw: woke.kw } : { k: 'fast', a: hx2(a), r: woke.r });
+      scan.probes++;
+      if (woke.up) hits.push({ a, how: 'fast', kw: woke.kw, wake: () => wakeFast(elm, a) });
+      scanProgress(((i + 1) / addresses.length) * 0.4, 'hızlı uyandırma 0x' + hx2(a) + ' · cevap veren: ' + answering(hits));
+      if (i % 16 === 15) scanSave();
+    }
+    await readAll(elm, line, hits, 0.4);
+  }
+
+  async function scanSlow(elm, line) {
+    await elm.exchange('ATSP4');
+    await elm.exchange('ATKW0');
+    const hits = [], bauds = [['10', '10400'], ['96', '9600']];
+    for (const [j, [baud, rate]] of bauds.entries()) {
+      for (let a = 0; a < 0x80; a++) {
+        if (scan.stop) return;
+        const woke = await wakeSlow(elm, a, baud);
+        if (woke.refused) {
+          line({ k: 'note', x: 'adapter refused ' + woke.refused });
+          if (/^ATIB/.test(woke.refused)) break;
+          scan.note = 'adaptör 5 baud uyandırmayı yapamıyor (' + woke.refused + ')';
+          return;
+        }
+        line(woke.up ? { k: 'slow', a: hx2(a), b: rate, r: woke.r, kw: woke.kw } : { k: 'slow', a: hx2(a), b: rate, r: woke.r });
+        scan.probes++;
+        if (woke.up) hits.push({ a, how: 'slow', b: rate, kw: woke.kw, wake: () => wakeSlow(elm, a, baud) });
+        scanProgress(((j * 0x80 + a + 1) / (2 * 0x80)) * 0.6, '5 baud uyandırma, ' + rate + ' · 0x' + hx2(a) + ' · cevap veren: ' +
+          answering(hits));
+        if (a % 16 === 15) scanSave();
+      }
+    }
+    await readAll(elm, line, hits, 0.6);
+  }
+
+  async function runScan(mode) {
+    if (recorder) {
+      flash('Önce kaydı DURDUR ile bitir', true);
+      return;
+    }
+    if (!navigator.bluetooth) {
+      flash('Bu tarayıcıda Web Bluetooth yok. Bluefy ile aç.', true);
+      return;
+    }
+    await ble.pick($('optAll').checked);
+    await ble.attach();
+    const wall = new Date(), st = fuelNow();
+    scan = { mode, sid: 'scan-' + K.stamp(wall), t0: wall.getTime(), lines: [], found: [], probes: 0, stop: false, end: '', note: '' };
+    const line = (record) => scan.lines.push(JSON.stringify(record));
+    // the tank as the page estimates it, so scans made at different levels can be lined up against a byte
+    line({ k: 'h', f: 'kwplog-scan/1', sid: scan.sid, t0: wall.toISOString(), tzo: -wall.getTimezoneOffset(), mode,
+      app: CONFIG.build, dev: ble.name, ua: navigator.userAgent.slice(0, 120),
+      fuel: { level: st.anchor ? Math.round(st.level * 10) / 10 : null, lamp: st.lamp ? st.lamp.stage : 0 } });
+    keepAwake();
+    drawScan();
+    tail('modül taraması: ' + ble.name);
+    const elm = new K.Elm(ble, { now: () => performance.now() });
+    elm.resetCommand = 'ATD';   // ATZ restarts the radio on some adapters, which would drop the link
+    try {
+      const info = await elm.setup();
+      line({ k: 'adapter', banner: info.banner, id: info.id, chip: info.chip, v: await elm.voltage() });
+      await (mode === 'fast' ? scanFast(elm, line) : scanSlow(elm, line));
+      scan.end = scan.stop ? 'user' : 'done';
+    } catch (error) {
+      scan.end = scan.stop ? 'user' : error instanceof K.LinkLost ? 'link_lost' : 'error';
+      line({ k: 'error', x: String((error && error.message) || error).slice(0, 300) });
+    }
+    if (scan.note) line({ k: 'note', x: scan.note });
+    line({ k: 'end', why: scan.end, s: Math.round((Date.now() - scan.t0) / 1000) });
+    scanSave();
+    ble.close();
+    const done = scan;
+    scan = null;
+    drawScan();
+    flash('Tarama ' + SCAN_END[done.end] + ': ' + done.found.length + ' modül' + (done.note ? ' · ' + done.note : ''), done.end !== 'done');
+  }
+
+  function drawScan() {
+    const running = !!scan, shown = scan || scansStored()[0];
+    for (const [id, mode, label] of [['scanFast', 'fast', 'HIZLI TARAMA'], ['scanSlow', 'slow', 'YAVAŞ TARAMA']]) {
+      $(id).textContent = running && scan.mode === mode ? 'TARAMAYI DURDUR' : label;
+      $(id).disabled = running && scan.mode !== mode;
+    }
+    $('scanMeter').hidden = !running;
+    $('scanOut').hidden = running || !shown;
+    const box = $('scanFound');
+    box.textContent = '';
+    if (!shown) {
+      $('scanState').textContent = '';
+      return;
+    }
+    if (!running) {
+      $('scanState').textContent = day(shown.t0) + ' ' + clock(shown.t0) + ' · ' + (shown.mode === 'fast' ? 'hızlı' : 'yavaş') +
+        ' tarama ' + (SCAN_END[shown.end] || 'yarım kaldı') + ' · ' + shown.probes + ' deneme, ' + shown.found.length + ' modül';
+    }
+    for (const unit of shown.found) {
+      const a = parseInt(unit.a, 16), group = unit.how === 'fast' ? SCAN_GUESS.find(([lo, hi]) => a >= lo && a <= hi) : null;
+      const row = el('div', 'scanmod'), keys = (unit.kw || '').replace(/[12]:/g, '').trim();
+      row.appendChild(mark(unit.data ? 'good' : unit.note ? 'warning' : '', unit.data ? '●' : '▲',
+        '0x' + unit.a + (group ? ' · ' + group[2] + '?' : '') + ' · ' + (unit.how === 'fast' ? 'hızlı uyandırma' : '5 baud, ' + unit.b)));
+      row.appendChild(el('div', 'note', [keys ? 'anahtar baytlar ' + keys : '', unit.id ? 'kimlik: ' + unit.id : '',
+        unit.data ? unit.data + ' okuma cevaplandı' : '', unit.note].filter(Boolean).join(' · ')));
+      box.appendChild(row);
+    }
+    if (!running && !shown.found.length) box.appendChild(el('div', 'note', 'Hiçbir modül cevap vermedi. Kontak kapalıysa hiçbiri vermez.'));
+  }
+
+  for (const [id, mode] of [['scanFast', 'fast'], ['scanSlow', 'slow']]) {
+    $(id).onclick = () => {
+      if (scan) {
+        scan.stop = true;
+        ble.close();   // ends a pending exchange at once
+        return;
+      }
+      runScan(mode).catch((error) => {
+        tail('tarama başlamadı: ' + error.message);
+        if (error.name !== 'NotFoundError') flash('Tarama başlamadı: ' + error.message, true);
+        scan = null;
+        drawScan();
+      });
+    };
+  }
+
+  $('scanSend').onclick = async () => {
+    const last = scansStored()[0];
+    if (!last) return;
+    const file = new File([last.text], 'kwp-' + last.sid + '.jsonl', { type: 'text/plain' });
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [file] })) await navigator.share({ files: [file] });
+      else {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(file);
+        a.download = file.name;
+        a.click();
+      }
+    } catch (error) {
+      if (error.name !== 'AbortError') flash('Gönderilemedi: ' + error.message, true);
+    }
+  };
+  $('scanCopy').onclick = async () => {
+    const last = scansStored()[0];
+    if (!last) return;
+    try {
+      await navigator.clipboard.writeText(last.text);
+      flash('Panoya kopyalandı');
+    } catch (error) { flash('Kopyalanamadı: ' + error.message, true); }
+  };
+
   // ---------------------------------------------------------------- page life
 
   $('optAll').checked = store.get('all', '') === '1';
@@ -3430,6 +3753,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   }, 2000);
 
   buildTiles();
+  drawScan();
   setState('idle');
   tail('kwplog ' + CONFIG.build + ' · ' + CONFIG.profile.id + ' rev ' + CONFIG.profile.rev);
   openDb().then(async () => {
