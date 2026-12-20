@@ -4,57 +4,220 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0d10">
 <meta name="robots" content="noindex, nofollow">
 <title>kwplog</title>
 <style>
-  :root { --bg: #0b0d10; --fg: #d7dde4; --dim: #7d8793; --line: #232a33; --ok: #3fb950; --warn: #d29922; --bad: #f85149; }
+  :root { color-scheme: dark; --bg: #0b0d10; --card: #14181e; --raise: #1b212a; --fg: #e6ebf0; --dim: #8b95a1; --line: #252c35;
+    --grid: #262d36; --s1: #338ced; --s2: #e76624; --s3: #00a888; --off: #444c57;
+    --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; --mono: ui-monospace, Menlo, Consolas, monospace; }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  body { margin: 0; padding: 12px 12px 40px; background: var(--bg); color: var(--fg);
-    font: 15px/1.35 ui-monospace, Menlo, Consolas, monospace; -webkit-text-size-adjust: 100%; }
-  button { font: inherit; color: var(--fg); background: #161b22; border: 1px solid var(--line); border-radius: 8px;
-    min-height: 52px; padding: 8px 12px; touch-action: manipulation; }
+  [hidden] { display: none !important; }
+  body { margin: 0 auto; max-width: 720px; padding: max(10px, env(safe-area-inset-top)) 12px 72px; background: var(--bg);
+    color: var(--fg); font: 15px/1.35 var(--sans); -webkit-text-size-adjust: 100%; }
+  button { font: inherit; font-weight: 600; color: var(--fg); background: var(--raise); border: 1px solid var(--line);
+    border-radius: 10px; min-height: 52px; padding: 8px 12px; touch-action: manipulation; }
   button:active { background: #263040; }
   button[disabled] { opacity: .4; }
-  #state { font-size: 20px; font-weight: 700; }
-  #state.rec { color: var(--ok); } #state.wait, #state.setup { color: var(--warn); } #state.link { color: var(--bad); }
-  #info, .dim { color: var(--dim); }
-  #live { margin: 10px 0; padding: 8px; border: 1px solid var(--line); border-radius: 8px; white-space: pre-wrap; min-height: 64px; }
-  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
-  #go { width: 100%; min-height: 64px; font-size: 18px; font-weight: 700; }
-  #wants div { padding: 6px 8px; margin: 4px 0; border-left: 3px solid var(--warn); background: #14181e; }
-  #wants div.done { border-color: var(--ok); color: var(--dim); }
-  #list div { display: grid; grid-template-columns: 1fr auto auto auto; gap: 6px; align-items: center; padding: 6px 0;
-    border-top: 1px solid var(--line); }
-  #list button { min-height: 40px; padding: 4px 10px; }
-  h2 { font-size: 13px; color: var(--dim); margin: 18px 0 4px; font-weight: 400; letter-spacing: .08em; }
-  input[type=text] { width: 100%; font: inherit; color: var(--fg); background: #0f1319; border: 1px solid var(--line);
-    border-radius: 6px; padding: 8px; }
-  label { display: block; margin: 8px 0; }
-  #tail { color: var(--dim); font-size: 12px; white-space: pre-wrap; word-break: break-all; }
-  #flash { position: fixed; left: 12px; right: 12px; bottom: 12px; padding: 10px; border-radius: 8px; background: #1f6f3a;
-    color: #fff; text-align: center; display: none; }
+  h2, h3, h4 { font-size: 12px; color: var(--dim); font-weight: 600; letter-spacing: .08em; margin: 18px 0 6px; }
+  h3 { margin: 0; }
+  h4 { margin: 16px 0 4px; }
+  h2 small { font-weight: 400; letter-spacing: 0; }
+  .dim, .note { color: var(--dim); }
+  .note { font-size: 13px; margin: 4px 0; }
+  .card { background: var(--card); border-radius: 12px; padding: 10px 12px; margin-top: 12px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 8px; }
+  .wide { width: 100%; margin-top: 10px; }
+  .small { min-height: 36px; padding: 4px 10px; font-size: 13px; }
+
+  /* A status is an icon in its status colour beside words in the text colour, never colour alone. */
+  .st b, .et b { font-weight: 700; margin-right: 5px; }
+  .good b { color: var(--good); } .warning b { color: var(--warning); } .serious b { color: var(--serious); }
+  .critical b { color: var(--critical); }
+  .chip { display: inline-block; font-size: 13px; padding: 3px 9px; border-radius: 999px; background: var(--card);
+    border: 1px solid var(--line); }
+  .badges, #chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  #chips:empty { display: none; }
+
+  #statusline { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; }
+  #state { font-size: 18px; font-weight: 700; }
+  #state::before { content: '●'; margin-right: 6px; color: var(--dim); }
+  #state.rec::before { color: var(--good); }
+  #state.wait::before, #state.setup::before { color: var(--warning); }
+  #state.link::before { color: var(--critical); }
+  #info { color: var(--dim); font-size: 13px; }
+  #go { width: 100%; min-height: 60px; font-size: 18px; font-weight: 700; margin-top: 10px; }
+  #go.stop { background: #26171a; border-color: #4a2427; }
+
+  /* live dashboard */
+  body:not(.live) #dash { display: none; }
+  body:not(.running) #markbox { display: none; }
+  #dash { margin-top: 12px; }
+  #hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; }
+  #rpm { font-size: 64px; font-weight: 650; line-height: .95; letter-spacing: -.02em; }
+  .unit { font-size: 13px; color: var(--dim); margin-left: 6px; }
+  #herotag { text-align: right; padding-bottom: 4px; min-width: 0; }
+  #mode { font-size: 18px; font-weight: 700; }
+  #gear { font-size: 13px; color: var(--dim); }
+  .meter { height: 8px; border-radius: 4px; background: rgba(51, 140, 237, .2); overflow: hidden; margin: 8px 0; }
+  .meter i { display: block; height: 100%; width: 0; border-radius: 4px; background: var(--s1); }
+  .meter.warning { background: rgba(251, 179, 21, .2); } .meter.warning i { background: var(--warning); }
+  .meter.critical { background: rgba(220, 60, 61, .22); } .meter.critical i { background: var(--critical); }
+  .meter.done { background: rgba(10, 172, 35, .2); } .meter.done i { background: var(--good); }
+  .tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
+  .tile { background: var(--card); border-radius: 10px; padding: 7px 9px; min-width: 0; }
+  .card .tile { background: var(--raise); }
+  .tl { font-size: 11px; font-weight: 600; letter-spacing: .06em; color: var(--dim); }
+  .tv { font-size: 25px; font-weight: 650; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tv small { font-size: 12px; font-weight: 400; color: var(--dim); margin-left: 3px; }
+  .ts { font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ts:empty::before { content: '\00a0'; }
+  .tripline { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 10px; font-size: 14px; color: var(--dim); }
+  .tripline b { color: var(--fg); font-weight: 650; margin-left: 4px; }
+
+  /* charts: small multiples on one time axis */
+  .chart { background: var(--card); border-radius: 10px; padding: 6px 8px 3px; margin-top: 6px; }
+  .chead { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 0 8px; font-size: 12px;
+    color: var(--dim); }
+  .cval { color: var(--fg); font-size: 14px; font-variant-numeric: tabular-nums; }
+  .plot { display: block; width: 100%; touch-action: pan-y; }
+  .plot text { font: 10px var(--sans); fill: var(--dim); paint-order: stroke; stroke: var(--card); stroke-width: 3px;
+    stroke-linejoin: round; }
+  .plot .grid { stroke: var(--grid); stroke-width: 1; }
+  .plot .ref { stroke: var(--dim); stroke-width: 1.5; stroke-dasharray: 6 4; }
+  .plot .line { fill: none; stroke: var(--s1); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .plot .dot { fill: var(--s1); stroke: var(--card); stroke-width: 2; }
+  .plot .cross { stroke: var(--fg); stroke-opacity: .5; stroke-width: 1; }
+  .plot .mark { stroke-width: 1.5; }
+  .plot .mark.critical { stroke: var(--critical); } .plot .mark.warning { stroke: var(--warning); }
+  .plot .mark.note { stroke: var(--dim); stroke-dasharray: 3 3; }
+  .plot .tri.critical { fill: var(--critical); } .plot .tri.warning { fill: var(--warning); } .plot .tri.note { fill: var(--dim); }
+  .seg.run { fill: var(--s1); } .seg.crank { fill: var(--s2); } .seg.key_on { fill: var(--s3); } .seg.afterrun { fill: var(--off); }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  .sw.run { background: var(--s1); } .sw.crank { background: var(--s2); } .sw.key_on { background: var(--s3); }
+  .sw.afterrun { background: var(--off); }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--dim); margin-top: 6px; }
+  .xaxis { position: relative; height: 16px; margin: 3px 8px 0; font-size: 11px; color: var(--dim); }
+  .xaxis span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+
+  /* fuel */
+  .range { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 10px; margin-top: 4px; }
+  #fRange { font-size: 30px; font-weight: 650; }
+  #fWarn { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; margin: 4px 0; }
+  #fWarn:empty { display: none; }
+  .fl { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+  /* wanted operating points */
+  #wants > .want { background: var(--card); border-radius: 10px; padding: 8px 10px 2px; margin-top: 6px; }
+  .wantlist .want { padding-top: 8px; border-top: 1px solid var(--line); }
+  .wtop { display: flex; justify-content: space-between; gap: 8px; font-size: 14px; }
+  .wtop .dim { white-space: nowrap; }
+  .want .meter { margin: 6px 0; }
+  details summary { cursor: pointer; padding: 6px 0; }
+  .wantlist summary { color: var(--dim); font-size: 13px; font-weight: 600; letter-spacing: .04em; }
+
+  /* trip summary */
+  .triphead { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; }
+  .events { list-style: none; margin: 0; padding: 0; }
+  .events li { display: grid; grid-template-columns: 62px minmax(0, 1fr); gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); }
+  .events time { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; padding-top: 1px; }
+  .et { font-weight: 600; }
+  .ed { color: var(--dim); font-size: 13px; }
+  .events li.minor .et { font-weight: 400; color: var(--dim); }
+  .scroll { overflow-x: auto; margin-top: 6px; }
+  table { border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; min-width: 100%; }
+  th, td { padding: 4px 10px 4px 0; text-align: right; white-space: nowrap; border-top: 1px solid var(--line); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--dim); font-weight: 600; }
+
+  /* recordings */
+  #list .rec { border-top: 1px solid var(--line); padding: 10px 0; }
+  .rcap { display: block; width: 100%; min-height: 0; padding: 0; border: 0; background: none; text-align: left; font-weight: 400; }
+  .rcap:active { background: none; }
+  .rwhen { display: block; font-weight: 650; }
+  .rmeta { display: block; color: var(--dim); font-size: 13px; }
+  .rbtn { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+  .rbtn button { min-height: 44px; padding: 4px; font-size: 13px; }
+
+  #sheet { position: fixed; inset: 0; z-index: 20; overflow-y: auto; background: var(--bg); padding: 0 12px 48px;
+    -webkit-overflow-scrolling: touch; }
+  #sheet > * { max-width: 720px; margin-left: auto; margin-right: auto; }
+  .sheethead { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: max(8px, env(safe-area-inset-top)) 0 8px; background: var(--bg); border-bottom: 1px solid var(--line); }
+  #sheetTitle { font-weight: 700; }
+  .sheethead button { min-height: 44px; }
+  body.sheet-open { overflow: hidden; }
+
+  #settings { margin-top: 18px; }
+  #settings summary { color: var(--dim); }
+  label { display: block; margin: 10px 0; }
+  input[type=text], input[type=number] { display: block; width: 100%; font: inherit; color: var(--fg); background: #0f1319;
+    border: 1px solid var(--line); border-radius: 8px; padding: 9px; margin-top: 4px; }
+  input[type=checkbox] { width: 18px; height: 18px; vertical-align: -3px; margin-right: 6px; }
+  #tail { color: var(--dim); font: 12px/1.35 var(--mono); white-space: pre-wrap; word-break: break-all; }
+  #flash { position: fixed; left: 12px; right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); z-index: 30; padding: 12px;
+    border-radius: 10px; background: #1f6f3a; color: #fff; text-align: center; font-weight: 600; display: none; }
 </style>
 </head>
 <body>
-<div><span id="state">HAZIR</span> <span id="info"></span></div>
-<pre id="live"></pre>
-<button id="go">BAĞLAN</button>
-<div id="wants"></div>
-<h2>GÖZLEM (kayda zaman damgasıyla düşer)</h2>
-<div class="row" id="marks"></div>
+<header>
+  <div id="statusline"><span id="state" class="idle">HAZIR</span><span id="info"></span></div>
+  <div id="chips"></div>
+  <button id="go">BAĞLAN</button>
+</header>
+
+<section id="dash" aria-label="canlı veri">
+  <div id="hero">
+    <div><span id="rpm">–</span><span class="unit">dev/dk</span></div>
+    <div id="herotag"><div id="mode">–</div><div id="gear"></div></div>
+  </div>
+  <div class="meter" id="rpmbar"><i></i></div>
+  <div class="tiles" id="tiles"></div>
+  <div class="strip" id="charts"></div>
+  <div class="tripline" id="trip"></div>
+</section>
+
+<section class="card" id="fuel" aria-label="yakıt ve menzil">
+  <h3>YAKIT</h3>
+  <div class="range"><div><span id="fRange">–</span><span class="unit">km menzil</span></div><div class="dim" id="fLevel"></div></div>
+  <div class="meter" id="fMeter" hidden><i></i></div>
+  <div class="note" id="fNote"></div>
+  <div id="fWarn"></div>
+  <div class="fl"><span class="note" id="fLast"></span><button class="small" id="fUndo" hidden>GERİ AL</button></div>
+  <div class="grid3"><button id="fFull">DEPO DOLDU</button><button id="fAdd">YAKIT ALDIM</button><button id="fGauge">GÖSTERGE</button></div>
+</section>
+
+<section id="wants"></section>
+
+<section id="markbox">
+  <h2>GÖZLEM <small>kayda zaman damgasıyla düşer</small></h2>
+  <div class="grid2" id="marks"></div>
+</section>
+
+<section class="card" id="last" hidden></section>
+
 <h2>KAYITLAR</h2>
 <div id="list"></div>
-<div class="row"><button id="shareAll">HEPSİNİ GÖNDER</button><button id="wipe">GÖNDERİLENLERİ SİL</button></div>
-<details>
-  <summary class="dim">ayar</summary>
+<div class="grid2"><button id="shareAll">HEPSİNİ GÖNDER</button><button id="wipe">GÖNDERİLENLERİ SİL</button></div>
+
+<details id="settings">
+  <summary>ayar</summary>
   <label><input type="checkbox" id="optAll"> listede tüm Bluetooth cihazlarını göster</label>
   <label><input type="checkbox" id="optGps"> konum ve hız da kaydedilsin</label>
+  <label>depo hacmi, litre<input type="number" id="optCap" inputmode="decimal" min="10" max="150" step="1"></label>
   <label>özel BLE düzeni: servis,bildirim,yazma (boşsa bilinenler denenir)<input type="text" id="optLayout" placeholder="fff0,fff1,fff2" autocapitalize="off" autocorrect="off"></label>
   <label>canlı aktarım adresi (https, boşsa kapalı)<input type="text" id="optSink" placeholder="https://..." autocapitalize="off" autocorrect="off"></label>
   <button id="demo">DENEME MODU (arabasız)</button>
 </details>
 <pre id="tail"></pre>
-<div id="flash"></div>
+
+<div id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" hidden>
+  <div class="sheethead"><span id="sheetTitle"></span><button id="sheetClose">KAPAT</button></div>
+  <div id="sheetBody"></div>
+</div>
+<div id="flash" role="status"></div>
 
 <script>/* kwplog core. One file, no dependencies, runs unchanged in the phone page and in node.
  *
@@ -1456,17 +1619,391 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   }
   let flashTimer = null;
   function flash(text, bad) {
-    const el = $('flash');
-    el.textContent = text;
-    el.style.background = bad ? '#8e2a25' : '#1f6f3a';
-    el.style.display = 'block';
+    const node = $('flash');
+    node.textContent = text;
+    node.style.background = bad ? '#8e2a25' : '#1f6f3a';
+    node.style.display = 'block';
     clearTimeout(flashTimer);
-    flashTimer = setTimeout(() => { el.style.display = 'none'; }, 2200);
+    flashTimer = setTimeout(() => { node.style.display = 'none'; }, 2200);
   }
+
+  // ---------------------------------------------------------------- words, numbers, DOM helpers
+
+  const MODE_TR = { idle: 'RÖLANTİ', overrun: 'MOTOR FRENİ', wot: 'TAM GAZ', load: 'YÜKTE', run: 'ÇALIŞIYOR', key_on: 'KONTAK AÇIK',
+    crank: 'MARŞ', afterrun: 'KONTAK KAPALI' };
+  const ST_TR = { run: 'motor çalışıyor', crank: 'marş', key_on: 'kontak açık', afterrun: 'kontak kapalı' };
+  const DTC_TR = { none: 'yok', stored: 'kayıtlı', intermittent: 'aralıklı', present: 'mevcut' };
+  const END_TR = { key_off: 'kontak kapatıldı', stall: 'STOP ETTİ', gap: 'veri kesildi', eof: 'kayıt bitti' };
+  const LOG_TR = { link_lost: 'bağlantı koptu', bus_down: 'motor beyni sustu', elm_timeout: 'adaptör cevapsız',
+    short_block: 'yarım blok', recorder_error: 'kaydedici hatası', hidden: 'ekran arka planda' };
+  const MARKER = { note: 'NOT' };
+  for (const [name, label] of CONFIG.profile.markers) MARKER[name] = label;
+
+  const NUM = [0, 1, 2].map((d) => new Intl.NumberFormat('tr-TR', { minimumFractionDigits: d, maximumFractionDigits: d, useGrouping: false }));
+  const ok = (v) => typeof v === 'number' && isFinite(v);
+  const lower = (text) => String(text).toLocaleLowerCase('tr-TR');
+
+  function fmt(v, d) {
+    d = d || 0;
+    if (!ok(v)) return '–';
+    const k = Math.pow(10, d), r = Math.round(v * k) / k;
+    return NUM[d].format(r === 0 ? 0 : r);
+  }
+
+  /* Table figures: fewer decimals the larger the number, and no trailing zeros. */
+  const NUM_UP_TO = [0, 1, 2].map((d) => new Intl.NumberFormat('tr-TR', { maximumFractionDigits: d, useGrouping: false }));
+  function auto(v) {
+    if (!ok(v)) return '–';
+    const d = Math.abs(v) >= 100 ? 0 : Math.abs(v) >= 10 ? 1 : 2, k = Math.pow(10, d), r = Math.round(v * k) / k;
+    return NUM_UP_TO[d].format(r === 0 ? 0 : r);
+  }
+
+  function dur(s) {
+    if (!ok(s)) return '–';
+    s = Math.round(s);
+    if (s < 60) return s + ' sn';
+    const m = Math.floor(s / 60);
+    if (m < 10) return m + ' dk' + (s % 60 ? ' ' + (s % 60) + ' sn' : '');
+    if (m < 60) return m + ' dk';
+    return Math.floor(m / 60) + ' sa' + (m % 60 ? ' ' + (m % 60) + ' dk' : '');
+  }
+
+  /* A duration as [value, unit] for a tile, short enough for a third of a phone screen. */
+  function durTile(s) {
+    if (!ok(s)) return ['–', ''];
+    if (s < 60) return [String(Math.round(s)), 'sn'];
+    if (s < 3600) return [String(Math.round(s / 60)), 'dk'];
+    const m = Math.round(s / 60);
+    return [Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0'), 'sa'];
+  }
+
+  const clock = (ms, sec) => new Date(ms).toLocaleTimeString('tr-TR', sec ? { hour: '2-digit', minute: '2-digit', second: '2-digit' }
+    : { hour: '2-digit', minute: '2-digit' });
+  const day = (ms) => new Date(ms).toLocaleDateString('tr-TR', { day: 'numeric', month: 'short' });
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  /* A status: the icon carries the status colour, the words stay in the text colour. */
+  function mark(level, icon, text) {
+    const node = el('span', 'st' + (level ? ' ' + level : ''));
+    if (icon) node.appendChild(el('b', '', icon));
+    node.appendChild(document.createTextNode(text));
+    return node;
+  }
+
+  function badge(level, icon, text) {
+    const node = mark(level, icon, text);
+    node.classList.add('chip');
+    return node;
+  }
+
+  function tile(label, value, unit, sub) {
+    const box = el('div', 'tile'), main = el('div', 'tv');
+    main.append(document.createTextNode(value), el('small', '', unit || ''));
+    box.append(el('div', 'tl', label), main, el('div', 'ts', sub || ''));
+    return box;
+  }
+
+  function table(head, rows) {
+    const wrap = el('div', 'scroll'), grid = el('table'), top = el('tr'), body = el('tbody');
+    for (const name of head) top.appendChild(el('th', '', name));
+    grid.appendChild(el('thead')).appendChild(top);
+    for (const row of rows) {
+      const line = el('tr');
+      for (const cell of row) line.appendChild(el('td', '', cell === null || cell === undefined || cell === '' ? '–' : String(cell)));
+      body.appendChild(line);
+    }
+    grid.appendChild(body);
+    wrap.appendChild(grid);
+    return wrap;
+  }
+
+  // ---------------------------------------------------------------- charts
+
+  const SVGNS = 'http://www.w3.org/2000/svg';
+  const GAP_S = 3;     // samples further apart are not joined by a line, as in the core's rule windows
+  const PAD_R = 6;     // room right of the newest point for its dot
+  const strips = new Set();   // charts on screen, redrawn when the width changes
+
+  function svg(tag, attrs, parent) {
+    const node = document.createElementNS(SVGNS, tag);
+    for (const key of Object.keys(attrs)) if (attrs[key] !== null && attrs[key] !== undefined) node.setAttribute(key, attrs[key]);
+    if (parent) parent.appendChild(node);
+    return node;
+  }
+
+  function label(parent, x, y, text, anchor) {
+    svg('text', { x: Math.round(x), y: Math.round(y), 'text-anchor': anchor || 'start' }, parent).textContent = text;
+  }
+
+  /* The sample closest to t, if one is within a gap's width of it. Rows are sorted by t. */
+  function nearest(rows, t) {
+    if (!rows || !rows.length) return null;
+    let lo = 0, hi = rows.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (rows[mid].t < t) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0 && t - rows[lo - 1].t < rows[lo].t - t) lo--;
+    return Math.abs(rows[lo].t - t) <= GAP_S ? rows[lo] : null;
+  }
+
+  /* Round axis ends and a step that gives two or three gridlines. */
+  function nice(lo, hi, spec) {
+    const span = spec.minSpan || 1;
+    if (!(hi >= lo)) {
+      lo = 0;
+      hi = span;
+    }
+    if (spec.zero && lo > 0) lo = 0;
+    if (hi - lo < span) {
+      const mid = (hi + lo) / 2;
+      lo = mid - span / 2;
+      hi = mid + span / 2;
+      if (spec.zero && lo < 0) {
+        hi -= lo;
+        lo = 0;
+      }
+    }
+    const raw = (hi - lo) / 2, mag = Math.pow(10, Math.floor(Math.log10(raw))), n = raw / mag;
+    const step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * mag;
+    return { lo: Math.floor(lo / step + 1e-9) * step, hi: Math.ceil(hi / step - 1e-9) * step, step };
+  }
+
+  /* Small multiples on one time axis: one series per chart on its own scale, and one crosshair across all of them
+   * that puts the reading under the finger into each chart's header. An optional lane on top shows engine state.
+   *
+   * render(view): view = { x0, x1, series: { key: [{ t, v }] }, exact: samples for readings, marks: [{ t, kind }],
+   *   ticks: [{ t, text }], when(t) -> text, idle(spec, rows, last) -> text, lane: { segs, events, say } }
+   */
+  class Strip {
+    constructor(host, specs, opt) {
+      this.host = host;
+      this.specs = specs;
+      this.opt = Object.assign({ height: 60, gap: GAP_S, endDot: false, lane: false }, opt);
+      this.cross = null;
+      this.view = null;
+      host.textContent = '';
+      if (this.opt.lane) {
+        const box = el('div', 'chart'), head = el('div', 'chead'), value = el('span', 'cval'), holder = el('div');
+        head.append(el('span', '', 'Motor durumu'), value);
+        box.append(head, holder);
+        host.appendChild(box);
+        this.lane = { value, holder };
+      }
+      this.charts = specs.map((spec) => {
+        const box = el('div', 'chart'), head = el('div', 'chead'), value = el('span', 'cval');
+        head.append(el('span', '', spec.label + (spec.unit ? ' · ' + spec.unit : '')), value);
+        const plot = svg('svg', { class: 'plot', height: this.opt.height, role: 'img' });
+        box.append(head, plot);
+        host.appendChild(box);
+        return { spec, value, plot };
+      });
+      this.axis = el('div', 'xaxis');
+      host.appendChild(this.axis);
+
+      let hold = null;
+      const point = (event) => {
+        const box = this.charts[0].plot.getBoundingClientRect(), v = this.view;
+        if (!v || !box.width) return;
+        const f = (event.clientX - box.left) / (box.width - PAD_R);
+        this.cross = v.x0 + Math.min(Math.max(f, 0), 1) * (v.x1 - v.x0);
+        clearTimeout(hold);
+        this.draw();
+      };
+      const release = (event) => {
+        if (event.type === 'pointerup' && event.pointerType === 'mouse') return;
+        clearTimeout(hold);
+        hold = setTimeout(() => {
+          this.cross = null;
+          this.draw();
+        }, event.pointerType === 'mouse' ? 0 : 3000);
+      };
+      host.addEventListener('pointerdown', point);
+      host.addEventListener('pointermove', (event) => { if (event.pointerType === 'mouse' || event.buttons) point(event); });
+      host.addEventListener('pointerup', release);
+      host.addEventListener('pointercancel', release);
+      host.addEventListener('pointerleave', release);
+      strips.add(this);
+    }
+
+    render(view) {
+      this.view = view;
+      this.draw();
+    }
+
+    draw() {
+      const v = this.view;
+      if (!v || !this.host.isConnected) return;
+      const W = Math.round(this.charts[0].plot.getBoundingClientRect().width);
+      if (W < 50) return;
+      const span = v.x1 - v.x0 || 1, X = (t) => ((t - v.x0) / span) * (W - PAD_R);
+      const at = this.cross === null ? null : nearest(v.exact, this.cross);
+      const crossX = this.cross === null ? null : X(at ? at.t : this.cross);
+      if (this.lane && v.lane) this._lane(v, W, X, crossX, at);
+      for (const chart of this.charts) this._chart(chart, v, W, X, crossX, at);
+      this._axis(v, W, X);
+    }
+
+    _chart(chart, v, W, X, crossX, at) {
+      const spec = chart.spec, rows = v.series[spec.key] || [], plot = chart.plot, H = this.opt.height;
+      let lo = Infinity, hi = -Infinity, last = null;
+      for (const row of rows) {
+        if (!ok(row.v) || row.t < v.x0 || row.t > v.x1) continue;
+        if (row.v < lo) lo = row.v;
+        if (row.v > hi) hi = row.v;
+        last = row;
+      }
+      for (const ref of spec.ref || []) {
+        lo = Math.min(lo, ref[0]);
+        hi = Math.max(hi, ref[0]);
+      }
+      const scale = nice(lo, hi, spec), top = 8, bottom = H - 6;
+      const Y = (value) => bottom - ((value - scale.lo) / (scale.hi - scale.lo)) * (bottom - top);
+      plot.textContent = '';
+      plot.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+      plot.setAttribute('width', W);
+      for (let g = scale.lo; g <= scale.hi + scale.step / 2; g += scale.step) {
+        const y = Math.round(Y(g)) + 0.5;
+        svg('line', { x1: 0, x2: W, y1: y, y2: y, class: 'grid' }, plot);
+      }
+      const digits = scale.step < 1 ? 1 : 0;
+      label(plot, 2, Y(scale.hi) + 12, fmt(scale.hi, digits));
+      label(plot, 2, Y(scale.lo) - 3, fmt(scale.lo, digits));
+      for (const [value, name] of spec.ref || []) {
+        const y = Y(value);
+        svg('line', { x1: 0, x2: W - PAD_R, y1: y, y2: y, class: 'ref' }, plot);
+        label(plot, W - PAD_R, y - 4, name + ' ' + fmt(value), 'end');
+      }
+      for (const m of v.marks || []) {
+        if (m.t < v.x0 || m.t > v.x1) continue;
+        const x = X(m.t).toFixed(1);
+        svg('line', { x1: x, x2: x, y1: 0, y2: H, class: 'mark ' + m.kind }, plot);
+      }
+      let d = '', pen = false, prevT = -Infinity;
+      for (const row of rows) {
+        const joined = row.t - prevT <= this.opt.gap;
+        prevT = row.t;
+        if (!ok(row.v)) {
+          pen = false;
+          continue;
+        }
+        const x = X(row.t).toFixed(1), y = Y(row.v).toFixed(1);
+        d += pen && joined ? 'L' + x + ' ' + y : 'M' + x + ' ' + y + 'h0';
+        pen = true;
+      }
+      if (d) svg('path', { d, class: 'line' }, plot);
+      if (this.opt.endDot && last) svg('circle', { cx: X(last.t).toFixed(1), cy: Y(last.v).toFixed(1), r: 4, class: 'dot' }, plot);
+      let reading;
+      if (crossX !== null) {
+        svg('line', { x1: crossX.toFixed(1), x2: crossX.toFixed(1), y1: 0, y2: H, class: 'cross' }, plot);
+        const value = at ? at[spec.key] : NaN;
+        if (ok(value)) svg('circle', { cx: crossX.toFixed(1), cy: Y(value).toFixed(1), r: 4, class: 'dot' }, plot);
+        reading = at ? fmt(value, spec.d) + (spec.unit ? ' ' + spec.unit : '') + ' · ' + v.when(at.t) : 'veri yok';
+      } else reading = v.idle(spec, rows, last);
+      chart.value.textContent = reading;
+      plot.setAttribute('aria-label', spec.label + ': ' + reading);
+    }
+
+    _lane(v, W, X, crossX, at) {
+      const lane = v.lane, H = 32;
+      this.lane.holder.textContent = '';
+      const plot = svg('svg', { class: 'plot', width: W, height: H, viewBox: '0 0 ' + W + ' ' + H, role: 'img',
+        'aria-label': 'Motor durumu: ' + lane.say }, this.lane.holder);
+      for (const [st, from, to] of lane.segs) {
+        // a 2 px surface gap between neighbours, and never thinner than 2 px so a one-second crank still shows
+        const x = X(from) + 1, w = Math.max(X(to) - X(from) - 2, 2);
+        svg('rect', { x: x.toFixed(1), y: 2, width: w.toFixed(1), height: 10, rx: 2, class: 'seg ' + st }, plot);
+      }
+      let free = -Infinity;
+      for (const e of lane.events) {
+        const x = X(e.t);
+        svg('path', { d: 'M' + x.toFixed(1) + ' 14l-4 7h8z', class: 'tri ' + e.kind }, plot);
+        const width = e.label.length * 5.6 + 6, left = Math.min(Math.max(x - width / 2, 0), W - width);
+        if (left < free) continue;   // labels never overlap; the event list carries every one
+        label(plot, left, 30, e.label);
+        free = left + width;
+      }
+      if (crossX !== null) svg('line', { x1: crossX.toFixed(1), x2: crossX.toFixed(1), y1: 0, y2: H, class: 'cross' }, plot);
+      this.lane.value.textContent = at ? lower(MODE_TR[at.mode] || at.mode) + ' · ' + v.when(at.t) : lane.say;
+    }
+
+    _axis(v, W, X) {
+      this.axis.textContent = '';
+      for (const tick of v.ticks || []) {
+        const x = X(tick.t);
+        if (x < -1 || x > W + 1) continue;
+        const text = el('span', '', tick.text);
+        text.style.left = (x / W) * 100 + '%';
+        if (x < 24) text.style.transform = 'none';
+        else if (x > W - 24) text.style.transform = 'translateX(-100%)';
+        this.axis.appendChild(text);
+      }
+    }
+  }
+
+  /* Per bucket the lowest and the highest value, in time order, so a short spike survives; a hole in the data
+   * becomes a break in the line. */
+  function decimate(S, key, x0, x1, buckets) {
+    const out = [], width = (x1 - x0) / buckets || 1;
+    let bucket = null, lo = null, hi = null, prevT = -Infinity;
+    const emit = () => {
+      if (lo) out.push.apply(out, lo.t <= hi.t ? [lo, hi] : [hi, lo]);
+      lo = hi = null;
+    };
+    const cut = () => {
+      emit();
+      if (!out.length || ok(out[out.length - 1].v)) out.push({ t: prevT, v: NaN });
+    };
+    for (const s of S) {
+      if (s.t - prevT > GAP_S) cut();
+      prevT = s.t;
+      const v = s[key];
+      if (!ok(v)) {
+        cut();
+        continue;
+      }
+      const b = Math.floor((s.t - x0) / width);
+      if (b !== bucket) {
+        emit();
+        bucket = b;
+      }
+      if (!lo || v < lo.v) lo = { t: s.t, v };
+      if (!hi || v > hi.v) hi = { t: s.t, v };
+    }
+    emit();
+    return out;
+  }
+
+  function clockTicks(t0, x0, x1) {
+    const minutes = (x1 - x0) / 60, step = [1, 2, 5, 10, 15, 30, 60, 120].find((m) => minutes / m <= 5) || 240;
+    const out = [], first = Math.ceil((t0 + x0 * 1000) / (step * 60000)) * step * 60000;
+    for (let ms = first; ms <= t0 + x1 * 1000; ms += step * 60000) out.push({ t: (ms - t0) / 1000, text: clock(ms) });
+    return out;
+  }
+
+  let resizeQueued = false;
+  window.addEventListener('resize', () => {
+    if (resizeQueued) return;
+    resizeQueued = true;
+    requestAnimationFrame(() => {
+      resizeQueued = false;
+      for (const strip of Array.from(strips)) {
+        if (strip.host.isConnected) strip.draw();
+        else if (strip !== liveStrip) strips.delete(strip);
+      }
+    });
+  });
 
   // ---------------------------------------------------------------- storage: IndexedDB, memory when it is refused
 
-  const sessions = new Map();   // sid -> { sid, t0, n, blocks, bytes, open, sent, shared }
+  const sessions = new Map();   // sid -> { sid, t0, n, blocks, bytes, open, sent, shared, sum }
   const memory = new Map();     // sid -> lines, used only without IndexedDB
   let db = null, pending = [], dirty = new Set(), flushing = null;
 
@@ -1539,6 +2076,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     await flush();
     sessions.delete(sid);
     memory.delete(sid);
+    digests.delete(sid);
     if (!db) return;
     const tx = db.transaction(['lines', 'ses'], 'readwrite');
     tx.objectStore('lines').delete(IDBKeyRange.bound([sid, 0], [sid, Infinity]));
@@ -1550,6 +2088,13 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     open(header) {
       sessions.set(header.sid, { sid: header.sid, t0: header.t0, n: 0, blocks: 0, bytes: 0, open: true, sent: 0, shared: false });
       this.line(header.sid, header);
+      // The live view starts over with every session: its times count from the session's first block.
+      tracker = new K.Tracker(cp);
+      lastSample = null;
+      hist = [];
+      liveMarks = [];
+      rate = 0;
+      live = { sid: header.sid, real: header.src !== 'demo', km: 0, l: 0, run_s: 0, rc0: null, dtcFirst: null, dtcLast: null };
       tail('kayıt başladı ' + header.sid);
       drawList();
     },
@@ -1558,6 +2103,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       pending.push({ sid, i: meta.n++, s: text });
       meta.bytes += text.length + 1;
       if (record.k === 'b') meta.blocks++;
+      if (record.k === 'x' && record.d && live && live.sid === sid) noteRead(record);
       dirty.add(sid);
       if (pending.length >= 40) flush();
     },
@@ -1568,7 +2114,316 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       flush();
       tail('kayıt bitti ' + sid + ' (' + why + ')');
       drawList();
+      queueStudy(sid).then((digest) => {
+        if (live && live.sid === sid) live = null;
+        drawList();
+        drawLast();
+        drawFuel();
+        if (digest && !digest.empty) flash('Yolculuk özeti hazır');
+      });
     },
+  };
+
+  // ---------------------------------------------------------------- reading a session back: digest and summary
+
+  const digests = new Map();   // sid -> { n, digest }, the last few analysed
+
+  async function study(sid, withRecords) {
+    const meta = sessions.get(sid);
+    if (!meta) throw new Error('kayıt yok');
+    const cached = digests.get(sid);
+    if (!withRecords && cached && cached.n === meta.n) return { digest: cached.digest };
+    const records = [];
+    for (const line of await readLines(sid, 0, meta.n)) {
+      if (!line) continue;
+      try {
+        records.push(JSON.parse(line));
+      } catch (error) { /* a line torn by a closed page */ }
+    }
+    const digest = K.analyze(records, cp, null);
+    digests.set(sid, { n: meta.n, digest });
+    if (digests.size > 4) digests.delete(digests.keys().next().value);
+    return { records, digest };
+  }
+
+  /* What the list, the fuel ledger and the next session's code comparison need, kept with the session. */
+  function summarize(digest) {
+    if (digest.empty) return { v: 1, empty: true, src: digest.src };
+    const ev = digest.ev || [], count = (name) => ev.filter((e) => e.e === name).length;
+    return { v: 1, src: digest.src, dur_s: digest.dur_s, run_s: digest.trip.run_s, idle_s: digest.trip.idle_s, km: digest.trip.km,
+      l: digest.trip.l, l100: digest.trip.l100, starts: count('start'), stalls: count('stall'), fails: count('crank_fail'), dtc_ch: count('dtc_change'),
+      dtc_n: digest.dtc ? digest.dtc.n : null, dtc_first: digest.dtc ? digest.dtc.first : null,
+      dtc_last: digest.dtc ? digest.dtc.last : null, rc: digest.run_counter_min || null };
+  }
+
+  async function studyAndStore(sid) {
+    const meta = sessions.get(sid);
+    if (!meta || meta.open) return null;
+    const { digest } = await study(sid);
+    if (!sessions.has(sid)) return null;
+    meta.sum = summarize(digest);
+    dirty.add(sid);
+    await flush();
+    if (ledgerTrip(meta)) saveFuel();
+    return digest;
+  }
+
+  let queue = Promise.resolve();
+  function queueStudy(sid) {
+    queue = queue.then(() => studyAndStore(sid)).catch((error) => {
+      tail('özet çıkarılamadı ' + sid + ': ' + error.message);
+      return null;
+    });
+    return queue;
+  }
+
+  const parseCodes = (items) => items.map((item) => { const [code, st, state] = item.split('/'); return { code, st, state }; });
+
+  /* The code list the drive before this one ended with, from the same source (a demo never compares with the car). */
+  function codesBefore(meta) {
+    const src = meta.sum && meta.sum.src, at = Date.parse(meta.t0);
+    let best = null, bestAt = -Infinity;
+    for (const other of sessions.values()) {
+      const t = Date.parse(other.t0);
+      if (other.sid !== meta.sid && other.sum && other.sum.dtc_last && other.sum.src === src && t < at && t > bestAt) {
+        best = other.sum.dtc_last;
+        bestAt = t;
+      }
+    }
+    if (src !== 'demo') {
+      for (const e of fuelData.log) {
+        if (e.k === 'trip' && e.dtc && e.sid !== meta.sid && e.at < at && e.at > bestAt) {
+          best = e.dtc;
+          bestAt = e.at;
+        }
+      }
+    }
+    return best;
+  }
+
+  function diffText(diff) {
+    const parts = [];
+    if (diff.add && diff.add.length) {
+      parts.push('yeni ' + diff.add.map((item) => { const [code, , state] = item.split('/'); return code + ' (' + (DTC_TR[state] || state) + ')'; }).join(', '));
+    }
+    if (diff.del && diff.del.length) parts.push('silinen ' + diff.del.join(', '));
+    if (diff.chg && diff.chg.length) {
+      parts.push('durumu değişen ' + diff.chg.map((item) => {
+        const m = /^(\S+) [0-9a-f]+\/(\w+)>[0-9a-f]+\/(\w+)$/.exec(item);
+        return m ? m[1] + ' ' + (DTC_TR[m[2]] || m[2]) + ' → ' + (DTC_TR[m[3]] || m[3]) : item;
+      }).join(', '));
+    }
+    return parts.join(' · ');
+  }
+
+  // ---------------------------------------------------------------- fuel: what is left in the tank
+
+  /* The ECU knows the injected quantity, not the tank level. The level is carried forward from the last time the
+   * driver said what was in the tank (DEPO DOLDU or GÖSTERGE): minus the fuel the recorded drives burnt, minus an
+   * estimate for engine minutes that the ECU's run counter shows but no drive recorded, plus fuel added since.
+   * A full-to-full fill with its litres calibrates the injected-quantity estimate. */
+  const DEFAULT_CAP = 44;       // Corsa C tank, litres
+  const DEFAULT_L100 = 5.5;     // until 20 km have been recorded
+  const DEFAULT_LPM = 0.04;     // litres per engine minute, until ten minutes have been recorded
+  let fuelData = loadFuel();
+
+  function loadFuel() {
+    let data = null;
+    try {
+      data = JSON.parse(store.get('fuel', 'null'));
+    } catch (error) { data = null; }
+    data = data && typeof data === 'object' ? data : {};
+    return { cap: Number(data.cap) > 0 ? Number(data.cap) : DEFAULT_CAP, log: Array.isArray(data.log) ? data.log : [],
+      cal: Array.isArray(data.cal) ? data.cal : [] };
+  }
+
+  function saveFuel() {
+    const excess = fuelData.log.length - 600;
+    if (excess > 0) {
+      const drop = new Set(fuelData.log.filter((e) => e.k === 'trip').sort((a, b) => a.at - b.at).slice(0, excess));
+      fuelData.log = fuelData.log.filter((e) => !drop.has(e));
+    }
+    store.set('fuel', JSON.stringify(fuelData));
+  }
+
+  function fuelFactor() {
+    const cal = fuelData.cal;
+    return cal.length ? cal.reduce((a, b) => a + b, 0) / cal.length : 1;
+  }
+
+  /* One finished, real drive in the ledger. The ledger outlives the recordings, which get deleted once sent. */
+  function ledgerTrip(meta) {
+    const sum = meta.sum, at = Date.parse(meta.t0);
+    if (!sum || sum.empty || sum.src === 'demo' || !ok(at)) return false;
+    const entry = { k: 'trip', sid: meta.sid, at, end: at + (sum.dur_s || 0) * 1000, km: sum.km, l: sum.l, run_s: sum.run_s,
+      rc: sum.rc, dtc: sum.dtc_last };
+    const index = fuelData.log.findIndex((e) => e.k === 'trip' && e.sid === meta.sid);
+    if (index < 0) fuelData.log.push(entry);
+    else if (JSON.stringify(fuelData.log[index]) !== JSON.stringify(entry)) fuelData.log[index] = entry;
+    else return false;
+    return true;
+  }
+
+  /* Engine minutes between two drives that no recording saw: the run counter at the next start, minus the counter
+   * at the last drive's first read and that drive's own running time. Counts only after the tank reading. */
+  function unrecorded(prev, nextStart, anchor) {
+    if (!prev || !prev.rc || !ok(nextStart) || prev.end < anchor.at) return 0;
+    const gap = nextStart - prev.rc[0] - (prev.run_s || 0) / 60;
+    return gap >= 3 && gap < 6000 ? gap : 0;
+  }
+
+  function fuelNow() {
+    const f = fuelData, factor = fuelFactor(), cur = live && live.real ? live : null;
+    const trips = f.log.filter((e) => e.k === 'trip').sort((a, b) => a.at - b.at);
+    // consumption from the latest 150 km or so, the drive in progress included
+    let km = cur ? cur.km : 0, raw = cur ? cur.l : 0, run = cur ? cur.run_s : 0;
+    for (let i = trips.length - 1; i >= 0 && km < 150; i--) {
+      km += trips[i].km || 0;
+      raw += trips[i].l || 0;
+      run += trips[i].run_s || 0;
+    }
+    const st = { factor, cal: f.cal.length, cap: f.cap, basisKm: km, l100: km >= 20 ? (raw / km) * 100 * factor : null, anchor: null };
+    const lpm = run >= 600 ? (raw / run) * 60 : DEFAULT_LPM;
+    for (const e of f.log) if ((e.k === 'full' || e.k === 'level') && (!st.anchor || e.at >= st.anchor.at)) st.anchor = e;
+    const anchor = st.anchor;
+    if (!anchor) return st;
+    let used = 0, unrec = 0, added = 0, prev = null;
+    for (const e of f.log) if (e.k === 'add' && e.at > anchor.at) added += e.add;
+    for (const trip of trips) {
+      if (trip.end > anchor.at) {
+        // a drive the tank reading fell into counts with the share of its time that came after the reading
+        used += (trip.l || 0) * (trip.at >= anchor.at ? 1 : (trip.end - anchor.at) / Math.max(trip.end - trip.at, 1));
+        unrec += unrecorded(prev, trip.rc ? trip.rc[0] : NaN, anchor);
+      }
+      prev = trip;
+    }
+    if (cur) {
+      used += cur.l - (anchor.liveSid === cur.sid ? anchor.liveL || 0 : 0);
+      if (cur.rc0 !== null) unrec += unrecorded(prev, cur.rc0, anchor);
+    }
+    st.rawUsed = used + unrec * lpm;
+    st.added = added;
+    st.unrec = unrec;
+    st.unrecL = unrec * lpm * factor;
+    const start = anchor.k === 'full' ? f.cap : anchor.litres;
+    st.level = Math.min(Math.max(start + added - st.rawUsed * factor, 0), f.cap);
+    st.range = (st.level / (st.l100 || DEFAULT_L100)) * 100;
+    return st;
+  }
+
+  function fuelWord(e) {
+    if (e.k === 'full') return 'depo dolduruldu' + (e.add ? ', ' + fmt(e.add, 1) + ' L' : '');
+    if (e.k === 'add') return fmt(e.add, 1) + ' L yakıt alındı';
+    return 'göstergeye göre ' + fmt(e.litres, 1) + ' L';
+  }
+
+  function lastFuelEvent() {
+    for (let i = fuelData.log.length - 1; i >= 0; i--) if (fuelData.log[i].k !== 'trip') return fuelData.log[i];
+    return null;
+  }
+
+  function fuelEvent(event) {
+    if (live && live.real) {
+      event.liveSid = live.sid;   // what the drive in progress burnt so far came before this reading
+      event.liveL = live.l;
+    }
+    fuelData.log.push(event);
+    saveFuel();
+    drawFuel();
+  }
+
+  function parseLevel(text, cap) {
+    text = String(text).trim().replace(',', '.');
+    const part = /^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/.exec(text);
+    if (part && +part[2] > 0) return cap * Math.min(+part[1] / +part[2], 1);
+    const n = parseFloat(text);
+    if (!ok(n) || n < 0) return null;
+    if (/%$/.test(text)) return cap * Math.min(n / 100, 1);
+    return n <= 1 ? cap * n : Math.min(n, cap);
+  }
+
+  function drawFuel() {
+    const st = fuelNow(), meter = $('fMeter'), warn = $('fWarn');
+    warn.textContent = '';
+    if (!st.anchor) {
+      $('fRange').textContent = '–';
+      $('fLevel').textContent = 'depo durumu bilinmiyor';
+      meter.hidden = true;
+      $('fNote').textContent = 'Depoyu doldurunca DEPO DOLDU, dolu değilse GÖSTERGE ile seviyeyi gir.' +
+        (st.l100 !== null ? ' Ortalama tüketim ' + fmt(st.l100, 1) + ' L/100 km.' : '');
+    } else {
+      $('fRange').textContent = '≈ ' + fmt(st.range);
+      $('fLevel').textContent = 'depoda ≈ ' + fmt(st.level, 1) + ' / ' + fmt(st.cap) + ' L';
+      meter.hidden = false;
+      meter.className = 'meter' + (st.range < 50 ? ' critical' : st.range < 100 ? ' warning' : '');
+      meter.firstChild.style.width = (st.level / st.cap) * 100 + '%';
+      $('fNote').textContent = (st.l100 === null ? 'tüketim henüz ölçülmedi, ' + fmt(DEFAULT_L100, 1) + ' L/100 km varsayıldı'
+        : 'ortalama ' + fmt(st.l100, 1) + ' L/100 km, son ' + fmt(st.basisKm) + ' km') +
+        (st.cal ? ' · düzeltme ×' + fmt(st.factor, 2) : ' · enjeksiyon miktarından tahmin');
+      if (st.range < 50) warn.appendChild(mark('critical', '✕', 'yakıt çok az'));
+      else if (st.range < 100) warn.appendChild(mark('warning', '▲', 'yakıt az'));
+      if (st.unrec >= 3) {
+        warn.appendChild(mark('warning', '▲', 'kayıtsız motor çalışması ' + Math.round(st.unrec) + ' dk, ≈' + fmt(st.unrecL, 1) + ' L düşüldü'));
+      }
+    }
+    const last = lastFuelEvent();
+    $('fLast').textContent = last ? 'son: ' + fuelWord(last) + ' · ' + day(last.at) + ' ' + clock(last.at) : '';
+    $('fUndo').hidden = !last;
+  }
+
+  $('fFull').onclick = () => {
+    const answer = prompt('Depo ağzına kadar doldu.\nKaç litre aldın? (düzeltme için; bilmiyorsan boş bırak)', '');
+    if (answer === null) return;
+    const pumped = parseFloat(String(answer).replace(',', '.'));
+    const st = fuelNow(), event = { k: 'full', at: Date.now() };
+    if (ok(pumped) && pumped > 0) {
+      event.add = pumped;
+      // full to full: what went in is what was burnt, which calibrates the estimate
+      if (st.anchor && st.anchor.k === 'full' && st.rawUsed >= 5) {
+        const ratio = (st.added + pumped) / st.rawUsed;
+        if (ratio > 0.5 && ratio < 2) {
+          event.cal = Math.round(ratio * 1000) / 1000;
+          fuelData.cal.push(event.cal);
+          if (fuelData.cal.length > 4) fuelData.cal.shift();
+        }
+      }
+    }
+    fuelEvent(event);
+    flash(event.cal ? 'Depo dolu · düzeltme ×' + fmt(fuelFactor(), 2) : 'Depo dolu olarak işaretlendi');
+  };
+  $('fAdd').onclick = () => {
+    const answer = prompt('Kaç litre yakıt aldın?', '');
+    if (answer === null) return;
+    const litres = parseFloat(String(answer).replace(',', '.'));
+    if (!(litres > 0 && litres <= 200)) {
+      flash('Anlaşılmadı: ' + answer, true);
+      return;
+    }
+    fuelEvent({ k: 'add', at: Date.now(), add: litres });
+    if (fuelNow().anchor) flash(fmt(litres, 1) + ' L eklendi');
+    else flash('Kaydedildi; menzil için depo durumunu da gir', true);
+  };
+  $('fGauge').onclick = () => {
+    const answer = prompt('Göstergedeki yakıt: 1/4, 1/2, 3/4 gibi kesir ya da litre (örn. 20)', '1/2');
+    if (answer === null) return;
+    const litres = parseLevel(answer, fuelData.cap);
+    if (litres === null) {
+      flash('Anlaşılmadı: ' + answer, true);
+      return;
+    }
+    fuelEvent({ k: 'level', at: Date.now(), litres: Math.round(litres * 10) / 10 });
+    flash('Depoda ' + fmt(litres, 1) + ' L olarak işaretlendi');
+  };
+  $('fUndo').onclick = () => {
+    const last = lastFuelEvent();
+    if (!last || !confirm('Son yakıt işlemi geri alınsın mı?\n' + fuelWord(last))) return;
+    fuelData.log.splice(fuelData.log.lastIndexOf(last), 1);
+    if (last.cal !== undefined) {
+      const index = fuelData.cal.lastIndexOf(last.cal);
+      if (index >= 0) fuelData.cal.splice(index, 1);
+    }
+    saveFuel();
+    drawFuel();
   };
 
   // ---------------------------------------------------------------- Bluetooth LE link
@@ -1625,13 +2480,68 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     },
   };
 
-  // ---------------------------------------------------------------- recording
+  // ---------------------------------------------------------------- recording and the live view
+
+  const LIVE_S = 120;
+  const LIVE_CHARTS = [
+    { key: 'rpm', label: 'Devir', unit: 'dev/dk', d: 0, minSpan: 1000, zero: true },
+    { key: 'speed', label: 'Hız', unit: 'km/sa', d: 0, minSpan: 20, zero: true },
+    { key: 'boost_rel', label: 'Turbo', unit: 'kPa', d: 0, minSpan: 20, ref: [[0, 'atmosfer']] },
+    { key: 'rail_err', label: 'Ray farkı', unit: 'bar', d: 0, minSpan: 50, ref: [[0, 'hedef']] },
+  ];
+  const TILES = [
+    { label: 'HIZ', unit: 'km/sa', val: (s) => s.speed, sub: (s) => (s.gear ? s.gear + '. vites' : '') },
+    { label: 'TURBO', unit: 'kPa', val: (s) => s.boost_rel, sub: (s) => 'mutlak ' + fmt(s.boost) + ' kPa' },
+    { label: 'SU', unit: '°C', val: (s) => s.coolant, sub: (s) => (s.coolant < 40 ? 'soğuk' : s.coolant < 75 ? 'ısınıyor' : 'sıcak'),
+      status: (s) => (s.coolant >= 105 ? ['critical', '✕', 'aşırı sıcak'] : null) },
+    { label: 'AKÜ', unit: 'V', d: 1, val: (s) => s.batt, sub: (s) => 'adaptör ' + fmt(s.adapter_v, 1) + ' V',
+      status: (s) => (s.st === 'run' && s.batt < 13.2 ? ['warning', '▲', 'şarj zayıf']
+        : s.st !== 'run' && s.batt < 11.8 ? ['warning', '▲', 'akü zayıf'] : null) },
+    { label: 'TÜKETİM', unit: (s) => (s.speed > 5 ? 'L/100' : 'L/sa'), d: 1,
+      val: (s) => (s.speed > 5 ? ((s.fuel_lph * fuelFactor()) / s.speed) * 100 : s.fuel_lph * fuelFactor()),
+      sub: (s) => (s.speed > 5 ? 'anlık' : 'dururken') },
+    { label: 'PEDAL', unit: '%', val: (s) => s.pedal / 2.55,
+      sub: (s) => [s.brake_1 || s.brake_2 ? 'fren' : '', s.clutch ? 'debriyaj' : ''].filter(Boolean).join(' · ') },
+    { label: 'YAKIT', unit: 'mm³', val: (s) => s.iq, sub: (s) => 'avans ' + fmt(s.soi) + '°' },
+    { label: 'RAY FARKI', unit: 'bar', val: (s) => s.rail_err, sub: (s) => 'ray ' + fmt(s.rail) + ' bar' },
+    { label: 'LAMBDA', unit: '', d: 2, val: (s) => s.lam, sub: (s) => 'hava ' + fmt(s.air_kgh) + ' kg/sa' },
+  ];
 
   let recorder = null, link = null, stopping = false, tracker = null, lastSample = null, lastAt = 0, rate = 0, lock = null;
+  let hist = [], liveMarks = [], live = null, liveStrip = null;
   const wants = CONFIG.wants.map((want) => ({ id: want.id, say: want.say, need: want.need_s,
     gate: K.compileExpr(want.gate, cp.known), show: want.show ? K.compileExpr(want.show, cp.known) : null,
     key: 'want.' + want.id + '.' + (want.since || ''), got: 0 }));
   for (const want of wants) want.got = Number(store.get(want.key, 0)) || 0;
+
+  function buildTiles() {
+    for (const spec of TILES) {
+      const box = tile(spec.label, '–', typeof spec.unit === 'string' ? spec.unit : '', '');
+      spec.value = box.children[1].firstChild;
+      spec.unitNode = box.children[1].lastChild;
+      spec.subNode = box.children[2];
+      $('tiles').appendChild(box);
+    }
+  }
+
+  function updateTile(spec, s) {
+    spec.value.nodeValue = fmt(spec.val(s), spec.d);
+    if (typeof spec.unit === 'function') spec.unitNode.textContent = spec.unit(s);
+    const status = spec.status ? spec.status(s) : null;
+    spec.subNode.textContent = status ? '' : spec.sub ? spec.sub(s) : '';
+    if (status) spec.subNode.appendChild(mark(status[0], status[1], status[2]));
+  }
+
+  /* Fault code and run counter reads of the drive in progress, for the chips and the fuel ledger. */
+  function noteRead(record) {
+    const p = K.unhex(record.d);
+    if (p[0] === 0x61 && p[1] === 0xa1 && p.length >= 5 && live.rc0 === null) live.rc0 = p[2] * 65536 + p[3] * 256 + p[4];
+    if (p[0] === 0x58) {
+      const codes = K.dtcList(p);
+      if (!live.dtcFirst) live.dtcFirst = codes;
+      live.dtcLast = codes;
+    }
+  }
 
   async function keepAwake() {
     try {
@@ -1643,12 +2553,15 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     $('state').textContent = TEXT[state] || state;
     $('state').className = state;
     $('go').textContent = state === 'idle' ? 'BAĞLAN' : 'DURDUR';
+    $('go').classList.toggle('stop', state !== 'idle');
+    document.body.classList.toggle('running', state !== 'idle');
+    draw();
   }
 
   function onBlock(record, data) {
     const now = record.t / 1000;
-    const sample = tracker.push(now, data, record.v);
-    const step = lastSample && !sample.joined ? Math.min(now - lastSample.t, 2.5) : 0;
+    const sample = tracker.push(now, data, record.v), prev = lastSample;
+    const step = prev && !sample.joined && now > prev.t ? Math.min(now - prev.t, 2.5) : 0;
     if (step) rate = rate ? rate * 0.9 + 0.1 / step : 1 / step;
     for (const want of wants) {
       if (want.got >= want.need || !step || !want.gate(sample)) continue;
@@ -1656,6 +2569,18 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       store.set(want.key, want.got.toFixed(1));
       if (want.got >= want.need) flash('TAMAM: ' + want.say);
     }
+    // the same integration the analysis does, so the live figures match the summary closely
+    if (live && step && prev.st === 'run') {
+      live.run_s += step;
+      if (ok(prev.speed)) live.km += (prev.speed * step) / 3600;
+      if (ok(prev.fuel_lph)) live.l += (prev.fuel_lph * step) / 3600;
+    }
+    if (prev && !sample.joined && prev.st === 'run' && sample.st !== 'run' && prev.ign && sample.ign) {
+      liveMarks.push({ t: now, kind: 'critical' });
+      flash('MOTOR STOP ETTİ', true);
+    }
+    hist.push(sample);
+    while (hist.length && hist[0].t < now - LIVE_S - 5) hist.shift();
     lastSample = sample;
     lastAt = Date.now();
     draw();
@@ -1663,20 +2588,90 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
 
   function draw() {
     const s = lastSample, meta = recorder && recorder.ses ? sessions.get(recorder.ses.sid) : null;
-    $('info').textContent = (link && link.name ? link.name + ' ' : '') + (lock ? '' : '· ekran kilidi açık kalmıyor ') +
-      (meta ? '· ' + meta.blocks + ' blok ' + rate.toFixed(1) + '/sn' : '');
+    const age = lastAt ? (Date.now() - lastAt) / 1000 : Infinity;
+    const on = !!(recorder && s && age < 15);
+    document.body.classList.toggle('live', on);
+    $('info').textContent = [recorder && link ? link.name : '', meta ? meta.blocks + ' blok' : '',
+      meta && rate ? fmt(rate, 1) + ' blok/sn' : ''].filter(Boolean).join(' · ');
+    drawChips(on ? s : null);
+    drawWants(on ? s : null);
+    drawFuel();
+    if (!on) return;
+    $('rpm').textContent = fmt(s.rpm);
+    $('rpmbar').firstChild.style.width = Math.min(Math.max(s.rpm / 4500, 0), 1) * 100 + '%';
+    $('mode').textContent = MODE_TR[s.mode] || s.mode;
+    $('gear').textContent = [s.gear ? s.gear + '. vites' : '', s.st === 'run' ? 'motor ' + dur(s.since_start) : ''].filter(Boolean).join(' · ');
+    for (const spec of TILES) updateTile(spec, s);
+    drawLiveCharts(s);
+    drawTripLine(s);
+  }
+
+  function drawChips(s) {
+    const host = $('chips');
+    host.textContent = '';
+    if (recorder && !lock) host.appendChild(badge('warning', '▲', 'ekran açık kalmıyor'));
+    if (live && !live.real) host.appendChild(badge('', '', 'deneme modu'));
     if (!s) return;
-    const n = (v, d) => (typeof v === 'number' && isFinite(v) ? v.toFixed(d || 0) : '-');
-    $('live').textContent = s.mode + '  devir ' + n(s.rpm) + '  yakıt ' + n(s.iq) + '  pedal ' + n(s.pedal) + '\n' +
-      'turbo ' + n(s.boost_rel) + ' kPa  hava ' + n(s.maf_raw) + '  lambda ' + n(s.lam, 2) + '\n' +
-      'su ' + n(s.coolant) + '  akü ' + n(s.batt, 1) + '/' + n(s.adapter_v, 1) + '  hız ' + n(s.speed) + '  kod ' + n(s.dtc_n);
-    const open = wants.filter((want) => want.got < want.need && (!want.show || want.show(s))).slice(0, 3);
-    $('wants').innerHTML = '';
-    for (const want of open) {
-      const el = document.createElement('div');
-      el.textContent = 'İSTENEN  ' + want.say + '  ' + want.got.toFixed(0) + '/' + want.need + ' sn';
-      $('wants').appendChild(el);
+    const codes = live && live.dtcLast, present = codes ? codes.filter((c) => c.state === 'present').length : 0;
+    host.appendChild(badge(present ? 'warning' : '', present ? '▲' : '', fmt(s.dtc_n) + ' kayıtlı kod' + (present ? ', ' + present + ' mevcut' : '')));
+    const diff = live && live.dtcFirst && codes ? K.dtcDiff(live.dtcFirst, codes) : null;
+    if (diff) host.appendChild(badge('warning', '▲', 'kod değişti: ' + diffText(diff)));
+  }
+
+  function drawLiveCharts(s) {
+    if (!liveStrip) liveStrip = new Strip($('charts'), LIVE_CHARTS, { height: 56, endDot: true });
+    const x1 = s.t, x0 = x1 - LIVE_S, series = {};
+    for (const spec of LIVE_CHARTS) series[spec.key] = hist.map((h) => ({ t: h.t, v: h[spec.key] }));
+    liveStrip.render({ x0, x1, series, exact: hist, marks: liveMarks,
+      ticks: [{ t: x0, text: '−2 dk' }, { t: x0 + 60, text: '−1 dk' }, { t: x1, text: 'şimdi' }],
+      when: (t) => (x1 - t < 1 ? 'şimdi' : '−' + Math.round(x1 - t) + ' sn'),
+      idle: (spec, rows, last) => (last ? fmt(last.v, spec.d) + (spec.unit ? ' ' + spec.unit : '') : '–') });
+  }
+
+  function drawTripLine(s) {
+    const host = $('trip');
+    host.textContent = '';
+    if (!live) return;
+    const litres = live.l * fuelFactor();
+    host.appendChild(el('span', '', 'BU YOLCULUK'));
+    for (const [name, value] of [['süre', dur(s.t)], ['yol', fmt(live.km, 1) + ' km'], ['yakıt', fmt(litres, 2) + ' L'],
+      ['ortalama', live.km >= 0.5 ? fmt((litres / live.km) * 100, 1) + ' L/100 km' : '–']]) {
+      const part = el('span', '', name);
+      part.appendChild(el('b', '', value));
+      host.appendChild(part);
     }
+  }
+
+  let wantsSig = '';
+  function drawWants(s) {
+    const host = $('wants');
+    if (s) {
+      wantsSig = '';
+      host.textContent = '';
+      for (const want of wants.filter((w) => w.got < w.need && (!w.show || w.show(s))).slice(0, 3)) host.appendChild(wantRow(want, 'İSTENEN · '));
+      return;
+    }
+    // without live data: the whole list folded, rebuilt only when a count moved so it stays open when opened
+    const sig = wants.map((w) => Math.min(w.got, w.need).toFixed(0)).join();
+    if (sig === wantsSig) return;
+    wantsSig = sig;
+    const was = host.querySelector('details');
+    host.textContent = '';
+    const done = wants.filter((w) => w.got >= w.need).length, box = el('details', 'card wantlist');
+    box.open = !!(was && was.open);
+    box.appendChild(el('summary', '', 'İSTENEN SÜRÜŞLER · ' + done + '/' + wants.length + ' tamam'));
+    for (const want of wants) box.appendChild(wantRow(want, ''));
+    host.appendChild(box);
+  }
+
+  function wantRow(want, prefix) {
+    const done = want.got >= want.need, row = el('div', 'want'), top = el('div', 'wtop');
+    top.append(el('span', '', (done ? '✓ ' : prefix) + want.say), el('span', 'dim', fmt(Math.min(want.got, want.need)) + '/' + want.need + ' sn'));
+    const meter = el('div', 'meter' + (done ? ' done' : '')), fill = el('i');
+    fill.style.width = Math.min(want.got / want.need, 1) * 100 + '%';
+    meter.appendChild(fill);
+    row.append(top, meter);
+    return row;
   }
 
   async function start(demo) {
@@ -1742,19 +2737,340 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   };
   $('demo').onclick = () => { if (!recorder) start(true).catch((error) => tail(String(error))); };
 
-  for (const [name, label] of CONFIG.profile.markers.concat([['note', 'NOT YAZ']])) {
-    const button = document.createElement('button');
-    button.textContent = label;
+  for (const [name, text] of CONFIG.profile.markers.concat([['note', 'NOT YAZ']])) {
+    const button = el('button', '', text);
     button.onclick = () => {
-      const text = name === 'note' ? prompt('Not') : '';
-      if (name === 'note' && !text) return;
-      if (recorder && recorder.mark(name, text)) flash(label + ' kaydedildi');
-      else flash('Kayıt açık değil, gözlem yazılmadı', true);
+      const note = name === 'note' ? prompt('Not') : '';
+      if (name === 'note' && !note) return;
+      if (recorder && recorder.mark(name, note)) {
+        if (lastSample) liveMarks.push({ t: lastSample.t, kind: 'note' });
+        flash(text + ' kaydedildi');
+      } else flash('Kayıt açık değil, gözlem yazılmadı', true);
     };
     $('marks').appendChild(button);
   }
 
-  // ---------------------------------------------------------------- export, live upload, position
+  // ---------------------------------------------------------------- trip summary
+
+  const TRIP_CHARTS = [
+    { key: 'speed', label: 'Hız', unit: 'km/sa', d: 0, minSpan: 20, zero: true },
+    { key: 'rpm', label: 'Devir', unit: 'dev/dk', d: 0, minSpan: 1000, zero: true },
+    { key: 'coolant', label: 'Su sıcaklığı', unit: '°C', d: 0, minSpan: 20, sum: 'range' },
+    { key: 'boost_rel', label: 'Turbo', unit: 'kPa', d: 0, minSpan: 20, ref: [[0, 'atmosfer']] },
+    { key: 'rail_err', label: 'Ray farkı', unit: 'bar', d: 0, minSpan: 50, ref: [[0, 'hedef']], sum: 'abs' },
+  ];
+  const ENV_ROWS = [['coolant', 'Su', '°C', 0], ['iat', 'Emme havası', '°C', 0], ['ambient', 'Dış hava', '°C', 0],
+    ['fuel_temp', 'Yakıt', '°C', 0], ['baro', 'Basınç', 'kPa', 0], ['batt', 'Akü, motor beyni', 'V', 1], ['adapter_v', 'Akü, adaptör', 'V', 1]];
+  const BIN_TR = { mode: 'durum', coolant: 'su °C', rpm_from: 'devirden', n: 'blok', s: 'sn', rpm: 'devir', iq: 'yakıt', pedal: 'pedal',
+    maf_raw: 'hava', maf_v: 'hava V', air_rev: 'hava/dev', boost_rel: 'turbo', rail_err: 'ray farkı', lam: 'lambda', batt: 'akü' };
+
+  function tripReading(spec, S) {
+    let first = NaN, last = NaN, max = -Infinity, abs = 0;
+    for (const s of S) {
+      const v = s[spec.key];
+      if (!ok(v)) continue;
+      if (!ok(first)) first = v;
+      last = v;
+      if (v > max) max = v;
+      if (Math.abs(v) > abs) abs = Math.abs(v);
+    }
+    if (!ok(first)) return '–';
+    const unit = spec.unit ? ' ' + spec.unit : '';
+    if (spec.sum === 'range') return fmt(first) + ' → ' + fmt(last) + unit + ' (en çok ' + fmt(max) + ')';
+    if (spec.sum === 'abs') return 'en büyük sapma ' + fmt(abs) + unit;
+    return 'en yüksek ' + fmt(max) + unit;
+  }
+
+  function eventMarks(ev) {
+    const marks = [];
+    for (const e of ev) {
+      if (e.e === 'stall') marks.push({ t: e.t, kind: 'critical', label: 'STOP' });
+      else if (e.e === 'crank_fail') marks.push({ t: e.t, kind: 'warning', label: 'marş' });
+      else if (e.e === 'dtc_change') marks.push({ t: e.t, kind: 'warning', label: 'kod' });
+      else if (e.e.indexOf('m:') === 0) marks.push({ t: e.t, kind: 'note', label: lower((MARKER[e.e.slice(2)] || e.e.slice(2)).split(' ')[0]) });
+    }
+    return marks;
+  }
+
+  function laneOf(S, marks) {
+    const segs = [], time = {};
+    for (const s of S) {
+      const open = segs[segs.length - 1];
+      if (open && !s.joined && open[0] === s.st) open[2] = s.t + s.dt;
+      else segs.push([s.st, s.t, s.t + s.dt]);
+      time[s.st] = (time[s.st] || 0) + s.dt;
+    }
+    const say = ['run', 'key_on', 'crank', 'afterrun'].filter((st) => time[st]).map((st) => ST_TR[st] + ' ' + dur(time[st])).join(', ');
+    return { segs, events: marks, say, time };
+  }
+
+  function legendOf(lane) {
+    const box = el('div', 'legend');
+    for (const st of ['run', 'crank', 'key_on', 'afterrun']) {
+      if (!lane.time[st]) continue;
+      const item = el('span');
+      item.append(el('i', 'sw ' + st), document.createTextNode(ST_TR[st]));
+      box.appendChild(item);
+    }
+    const kinds = new Set(lane.events.map((e) => e.kind));
+    if (kinds.has('critical')) box.appendChild(mark('critical', '▲', 'stop etti'));
+    if (kinds.has('warning')) box.appendChild(mark('warning', '▲', 'marş tutmadı / kod değişti'));
+    if (kinds.has('note')) box.appendChild(mark('', '▲', 'gözlem'));
+    return box;
+  }
+
+  function describe(e, digest, firstJoin) {
+    const water = (v) => 'su ' + fmt(v) + ' °C';
+    switch (e.e) {
+      case 'start':
+        return ['', '▶', 'Motor çalıştı', [ok(e.crank_s) ? 'marş ' + fmt(e.crank_s, 1) + ' sn' : '', water(e.coolant),
+          ok(e.run_s) ? dur(e.run_s) + ' çalıştı, ' + (END_TR[e.end] || e.end) : '']];
+      case 'stall':
+        return ['critical', '✕', 'STOP ETTİ', ['çalıştıktan ' + dur(e.ss) + ' sonra', water(e.coolant), 'devir ' + fmt(e.rpm),
+          'yakıt ' + fmt(e.iq) + ' mm³', 'pedal %' + fmt(e.pedal / 2.55)]];
+      case 'crank_fail':
+        return ['warning', '▲', 'Marş tutmadı', [fmt(e.crank_s, 1) + ' sn marş', water(e.coolant), 'akü ' + fmt(e.batt, 1) + ' V']];
+      case 'key_off':
+        return ['', '■', 'Kontak kapatıldı', [ok(e.ss) ? 'motor ' + dur(e.ss) + ' çalıştı' : '']];
+      case 'ign_on':
+        return ['minor', '○', 'Kontak açıldı', [water(e.coolant), 'akü ' + fmt(e.batt, 1) + ' V']];
+      case 'join': {
+        if (e === firstJoin) return ['minor', '·', 'Kayıt başladı', [ST_TR[e.st] || e.st, water(e.coolant)]];
+        const gap = (digest.gaps || []).find((g) => Math.abs(g[1] - e.t) < 0.05);
+        return ['minor', '·', 'Veri geri geldi', [gap ? dur(gap[1] - gap[0]) + ' kesintiden sonra' : '', ST_TR[e.st] || e.st]];
+      }
+      case 'dtc_change':
+        return ['warning', '▲', 'Arıza kodları değişti', [diffText(e)]];
+      default:
+        if (e.e.indexOf('m:') === 0) {
+          const name = e.e.slice(2);
+          return ['', '✎', name === 'note' ? 'Not' : MARKER[name] || name, [e.x || '']];
+        }
+        return ['minor', '·', e.e, []];
+    }
+  }
+
+  function eventRow(e, when, digest, firstJoin) {
+    const [level, icon, title, details] = describe(e, digest, firstJoin);
+    const row = el('li', level), body = el('div'), head = el('div', 'et');
+    if (icon) head.appendChild(el('b', '', icon));
+    head.appendChild(document.createTextNode(title));
+    body.appendChild(head);
+    const text = details.filter(Boolean).join(' · ');
+    if (text) body.appendChild(el('div', 'ed', text));
+    row.append(el('time', '', when(e.t)), body);
+    return row;
+  }
+
+  function minuteRows(S, t0) {
+    const rows = [];
+    let cur = null;
+    for (const s of S) {
+      const key = Math.floor((t0 + s.t * 1000) / 60000);
+      if (!cur || cur.key !== key) {
+        cur = { key, n: 0, speed: 0, rpm: 0, top: 0, water: 0, boost: -Infinity, lph: 0, modes: {} };
+        rows.push(cur);
+      }
+      cur.n++;
+      cur.speed += s.speed;
+      cur.rpm += s.rpm;
+      cur.top = Math.max(cur.top, s.rpm);
+      cur.water += s.coolant;
+      if (ok(s.boost_rel)) cur.boost = Math.max(cur.boost, s.boost_rel);
+      if (ok(s.fuel_lph)) cur.lph += s.fuel_lph;
+      cur.modes[s.mode] = (cur.modes[s.mode] || 0) + 1;
+    }
+    const factor = fuelFactor();
+    return rows.map((r) => {
+      const mode = Object.keys(r.modes).sort((a, b) => r.modes[b] - r.modes[a])[0];
+      return [clock(r.key * 60000), lower(MODE_TR[mode] || mode), fmt(r.speed / r.n), fmt(r.rpm / r.n), fmt(r.top), fmt(r.water / r.n),
+        ok(r.boost) ? fmt(r.boost) : '–', fmt((r.lph / r.n) * factor, 1)];
+    });
+  }
+
+  /* One trip: the figures, alerts, events and fault codes; full adds the charts and tables. Charts need the element
+   * to be on screen to know their width, so the caller runs view.mount() after inserting it. */
+  function tripView(meta, digest, S, full) {
+    const box = el('div', 'tripview'), t0 = Date.parse(digest.t0), factor = fuelFactor();
+    const when = (t) => clock(t0 + t * 1000, true);
+    if (!full) {
+      const head = el('div', 'triphead');
+      head.append(el('h3', '', 'SON YOLCULUK'), el('span', 'dim', day(t0) + ' ' + clock(t0) + '–' + clock(t0 + digest.dur_s * 1000) +
+        (digest.src === 'demo' ? ' · deneme' : '')));
+      box.appendChild(head);
+    }
+    if (digest.empty) {
+      box.appendChild(el('p', 'note', 'Bu kayıtta motor beyninden veri yok.'));
+      return box;
+    }
+    const trip = digest.trip, ev = digest.ev || [];
+    const litres = trip.l * factor, l100 = trip.l100 === null ? null : trip.l100 * factor;
+    const avg = trip.run_s >= 60 ? trip.km / (trip.run_s / 3600) : NaN, run = durTile(trip.run_s), idle = durTile(trip.idle_s);
+    const tiles = el('div', 'tiles');
+    tiles.append(
+      tile('MESAFE', fmt(trip.km, 1), 'km', ''),
+      tile('TÜKETİM', fmt(l100, 1), 'L/100', l100 === null ? 'yol çok kısa' : 'litre / 100 km'),
+      tile('YAKIT', fmt(litres, 2), 'L', factor !== 1 ? 'düzeltme ×' + fmt(factor, 2) : 'tahmini'),
+      tile('ÇALIŞMA', run[0], run[1], 'kayıt ' + dur(digest.dur_s)),
+      tile('RÖLANTİ', idle[0], idle[1], trip.run_s ? '%' + fmt((trip.idle_s / trip.run_s) * 100) + ' oranında' : ''),
+      tile('ORT. HIZ', fmt(avg), 'km/sa', 'motor çalışırken'));
+    box.appendChild(tiles);
+
+    const stalls = ev.filter((e) => e.e === 'stall'), fails = ev.filter((e) => e.e === 'crank_fail');
+    const changes = ev.filter((e) => e.e === 'dtc_change');
+    const before = codesBefore(meta), between = before && digest.dtc ? K.dtcDiff(parseCodes(before), parseCodes(digest.dtc.first)) : null;
+    const lamps = digest.dtc ? digest.dtc.last.filter((item) => /\/lamp$/.test(item)).map((item) => item.split('/')[0]) : [];
+    const badges = el('div', 'badges');
+    badges.appendChild(stalls.length ? badge('critical', '✕', stalls.length + ' kez stop etti') : badge('good', '●', 'stop etmedi'));
+    if (fails.length) badges.appendChild(badge('warning', '▲', 'marş ' + fails.length + ' kez tutmadı'));
+    if (changes.length || between) badges.appendChild(badge('warning', '▲', 'arıza kodları değişti'));
+    else if (digest.dtc) badges.appendChild(badge('good', '●', 'kodlar değişmedi'));
+    else badges.appendChild(badge('', '', 'kod listesi okunmadı'));
+    if (lamps.length) badges.appendChild(badge('warning', '▲', 'lamba yakan: ' + lamps.join(' ')));
+    box.appendChild(badges);
+
+    let lane = null;
+    if (full && S && S.length > 1) {
+      lane = laneOf(S, eventMarks(ev));
+      box.appendChild(el('h4', '', 'ZAMAN ÇİZELGESİ'));
+      const host = el('div', 'strip');
+      box.append(host, legendOf(lane));
+      box.mount = () => {
+        const x0 = S[0].t, x1 = S[S.length - 1].t + S[S.length - 1].dt;
+        const strip = new Strip(host, TRIP_CHARTS, { height: 72, gap: Infinity, lane: true });
+        const buckets = Math.min(Math.max(Math.round(host.getBoundingClientRect().width - 16), 100), 600), series = {};
+        for (const spec of TRIP_CHARTS) series[spec.key] = decimate(S, spec.key, x0, x1, buckets);
+        strip.render({ x0, x1, series, exact: S, marks: lane.events, lane, ticks: clockTicks(t0, x0, x1),
+          when: (t) => clock(t0 + t * 1000, true), idle: (spec) => tripReading(spec, S) });
+      };
+    }
+
+    box.appendChild(el('h4', '', 'OLAYLAR'));
+    const firstJoin = ev.find((e) => e.e === 'join'), shown = ev.filter((e) => full || (e.e !== 'join' && e.e !== 'ign_on'));
+    const list = el('ol', 'events'), limit = full ? Infinity : 8;
+    for (const e of shown.slice(0, limit)) list.appendChild(eventRow(e, when, digest, firstJoin));
+    if (shown.length > limit) {
+      const more = el('li', 'minor');
+      more.append(el('time', '', ''), el('div', 'ed', '… ' + (shown.length - limit) + ' olay daha, ayrıntılı özette'));
+      list.appendChild(more);
+    }
+    if (!shown.length) box.appendChild(el('p', 'note', 'olay yok'));
+    else box.appendChild(list);
+
+    box.appendChild(el('h4', '', 'ARIZA KODLARI'));
+    if (!digest.dtc) {
+      const count = digest.env.dtc_n;
+      box.appendChild(el('p', 'note', 'Bu yolculukta kod listesi okunmadı.' + (count ? ' Motor beyni ' + fmt(count[3]) + ' kayıtlı kod bildiriyor.' : '')));
+    } else {
+      const present = digest.dtc.last.filter((item) => item.split('/')[2] === 'present').length;
+      box.appendChild(el('p', 'note', digest.dtc.n + ' kayıtlı kod' + (present ? ', ' + present + ' tanesi mevcut' : '') + ' · liste ' +
+        digest.dtc.reads + ' kez okundu'));
+      if (before) box.appendChild(el('p', 'note', between ? 'Önceki yolculuğa göre: ' + diffText(between) : 'Önceki yolculuğa göre değişiklik yok.'));
+      for (const e of changes) box.appendChild(el('p', 'note', when(e.t) + ', yolculuk sırasında: ' + diffText(e)));
+      if (full) {
+        box.appendChild(table(['Kod', 'Durum', 'Lamba', 'Durum baytı'], digest.dtc.last.map((item) => {
+          const [code, st, state, lamp] = item.split('/');
+          return [code, DTC_TR[state] || state, lamp ? '▲ yanıyor' : 'sönük', st];
+        })));
+      }
+    }
+    if (!full) {
+      const more = el('button', 'wide', 'AYRINTILI ÖZET · grafikler ve tablolar');
+      more.onclick = () => openSheet(meta.sid);
+      box.appendChild(more);
+      return box;
+    }
+
+    box.appendChild(el('h4', '', 'ORTAM'));
+    box.appendChild(table(['Ölçüm', 'İlk', 'En düşük', 'En yüksek', 'Son'], ENV_ROWS.filter(([key]) => digest.env[key])
+      .map(([key, name, unit, d]) => [name + ' ' + unit].concat(digest.env[key].map((v) => fmt(v, d))))));
+
+    box.appendChild(el('h4', '', 'KAYIT KALİTESİ'));
+    const quality = [digest.n.b + ' blok', fmt(digest.hz, 1) + ' blok/sn', digest.gaps.length + ' veri kesintisi'];
+    for (const key of Object.keys(digest.log.n)) if (LOG_TR[key]) quality.push(LOG_TR[key] + ' ×' + digest.log.n[key]);
+    box.appendChild(el('p', 'note', quality.join(' · ')));
+
+    if (digest.bins.rows.length) {
+      const bins = el('details');
+      bins.appendChild(el('summary', 'note', 'Çalışma noktaları: durum, su ve devir bandına göre ortanca değerler'));
+      bins.appendChild(table(digest.bins.cols.map((c) => BIN_TR[c] || c), digest.bins.rows.map((row) =>
+        row.map((v, i) => (i === 0 ? lower(MODE_TR[v] || v) : typeof v === 'number' ? auto(v) : v)))));
+      box.appendChild(bins);
+    }
+    if (S && S.length) {
+      const minutes = el('details');
+      minutes.appendChild(el('summary', 'note', 'Dakika dakika veri tablosu'));
+      minutes.appendChild(table(['Saat', 'Durum', 'Hız', 'Devir', 'En yüksek devir', 'Su °C', 'Turbo en çok', 'L/sa'], minuteRows(S, t0)));
+      box.appendChild(minutes);
+    }
+    return box;
+  }
+
+  let lastSeq = 0;
+  async function drawLast() {
+    const seq = ++lastSeq, host = $('last');
+    const meta = Array.from(sessions.values()).filter((m) => !m.open && m.sum && !m.sum.empty).sort((a, b) => (a.sid < b.sid ? 1 : -1))[0];
+    if (!meta) {
+      host.hidden = true;
+      return;
+    }
+    try {
+      const { digest } = await study(meta.sid);
+      if (seq !== lastSeq) return;
+      host.textContent = '';
+      host.appendChild(tripView(meta, digest, null, false));
+      host.hidden = false;
+    } catch (error) {
+      tail('son yolculuk gösterilemedi: ' + error.message);
+    }
+  }
+
+  // ---------------------------------------------------------------- the trip sheet
+
+  async function openSheet(sid) {
+    const meta = sessions.get(sid);
+    if (!meta) return;
+    if (meta.open) {
+      flash('Kayıt sürüyor; özet kayıt bitince çıkar', true);
+      return;
+    }
+    const at = Date.parse(meta.t0);
+    $('sheetTitle').textContent = 'YOLCULUK · ' + day(at) + ' ' + clock(at);
+    $('sheetBody').textContent = 'hesaplanıyor…';
+    $('sheet').hidden = false;
+    $('sheet').scrollTop = 0;
+    document.body.classList.add('sheet-open');
+    try {
+      if (!history.state || !history.state.sheet) history.pushState({ sheet: sid }, '');
+    } catch (error) { /* the back button then leaves the page as before */ }
+    try {
+      const { records, digest } = await study(sid, true);
+      if ($('sheet').hidden) return;
+      const view = tripView(meta, digest, K.samplesOf(records, cp), true);
+      $('sheetTitle').textContent = 'YOLCULUK · ' + day(at) + ' ' + clock(at) + '–' + clock(at + (digest.dur_s || 0) * 1000);
+      $('sheetBody').textContent = '';
+      $('sheetBody').appendChild(view);
+      if (view.mount) view.mount();
+    } catch (error) {
+      $('sheetBody').textContent = 'özet çıkarılamadı: ' + error.message;
+    }
+  }
+
+  function closeSheet() {
+    $('sheet').hidden = true;
+    $('sheetBody').textContent = '';
+    document.body.classList.remove('sheet-open');
+    for (const strip of Array.from(strips)) if (strip !== liveStrip && !strip.host.isConnected) strips.delete(strip);   // let its samples go
+  }
+
+  $('sheetClose').onclick = () => {
+    if (history.state && history.state.sheet) history.back();
+    else closeSheet();
+  };
+  window.addEventListener('popstate', () => { if (!$('sheet').hidden) closeSheet(); });
+  document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !$('sheet').hidden) $('sheetClose').click(); });
+
+  // ---------------------------------------------------------------- the recordings list, export, live upload, position
 
   async function fileOf(sid) {
     const meta = sessions.get(sid);
@@ -1787,45 +3103,63 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   }
 
   function caption(meta) {
-    return meta.sid + '  ' + meta.blocks + ' blok ' + Math.ceil(meta.bytes / 1024) + ' kB' +
-      (meta.open ? '  AÇIK' : '') + (meta.shared ? '  ✓' : '') + (meta.sent >= meta.n && meta.sent ? '  ⇡' : '');
+    const sum = meta.sum, parts = [];
+    if (meta.open) parts.push('KAYITTA');
+    else if (sum && !sum.empty) {
+      parts.push(dur(sum.dur_s), fmt(sum.km, 1) + ' km');
+      if (ok(sum.l100)) parts.push(fmt(sum.l100 * fuelFactor(), 1) + ' L/100 km');
+    }
+    parts.push(meta.blocks + ' blok', Math.ceil(meta.bytes / 1024) + ' kB');
+    return parts.join(' · ') + (meta.shared ? '  ✓ gönderildi' : '') + (meta.sent >= meta.n && meta.sent ? '  ⇡ aktarıldı' : '');
   }
 
   /* Counts move while a session is open; only the captions are redrawn so a tap never lands on a rebuilt button. */
   function refreshList() {
-    for (const el of $('list').querySelectorAll('span[data-sid]')) {
-      const meta = sessions.get(el.dataset.sid);
-      if (meta) el.textContent = caption(meta);
+    for (const node of $('list').querySelectorAll('span[data-sid]')) {
+      const meta = sessions.get(node.dataset.sid);
+      if (meta) node.textContent = caption(meta);
     }
   }
 
   function drawList() {
     const list = $('list');
-    list.innerHTML = '';
+    list.textContent = '';
     const all = Array.from(sessions.values()).sort((a, b) => (a.sid < b.sid ? 1 : -1));
-    if (!all.length) list.textContent = 'kayıt yok';
+    if (!all.length) list.appendChild(el('p', 'note', 'kayıt yok'));
     for (const meta of all) {
-      const row = document.createElement('div'), name = document.createElement('span');
-      name.dataset.sid = meta.sid;
-      name.textContent = caption(meta);
-      const send = document.createElement('button'), copy = document.createElement('button'), kill = document.createElement('button');
-      send.textContent = 'GÖNDER';
+      const row = el('div', 'rec'), open = el('button', 'rcap'), at = Date.parse(meta.t0), sum = meta.sum;
+      const info = el('span', 'rmeta', caption(meta));
+      info.dataset.sid = meta.sid;
+      open.append(el('span', 'rwhen', (ok(at) ? day(at) + ' ' + clock(at) : meta.sid) + (sum && sum.src === 'demo' ? ' · deneme' : '')), info);
+      open.onclick = () => openSheet(meta.sid);
+      row.appendChild(open);
+      if (sum && !sum.empty && (sum.stalls || sum.fails || sum.dtc_ch)) {
+        const badges = el('div', 'badges');
+        if (sum.stalls) badges.appendChild(badge('critical', '✕', sum.stalls + ' kez stop'));
+        if (sum.fails) badges.appendChild(badge('warning', '▲', 'marş tutmadı ×' + sum.fails));
+        if (sum.dtc_ch) badges.appendChild(badge('warning', '▲', 'kod değişti'));
+        row.appendChild(badges);
+      }
+      const buttons = el('div', 'rbtn'), view = el('button', '', 'ÖZET'), send = el('button', '', 'GÖNDER');
+      const copy = el('button', '', 'KOPYALA'), kill = el('button', '', 'SİL');
+      view.disabled = meta.open;
+      view.onclick = () => openSheet(meta.sid);
       send.onclick = () => share([meta.sid]);
-      copy.textContent = 'KOPYALA';
       copy.onclick = async () => {
         try {
           await navigator.clipboard.writeText(await (await fileOf(meta.sid)).text());
           flash('Panoya kopyalandı');
         } catch (error) { flash('Kopyalanamadı: ' + error.message, true); }
       };
-      kill.textContent = 'SİL';
       kill.disabled = meta.open;
       kill.onclick = async () => {
         if (!confirm(meta.sid + ' silinsin mi?' + (meta.shared || meta.sent >= meta.n ? '' : ' Henüz gönderilmedi.'))) return;
         await dropSession(meta.sid);
         drawList();
+        drawLast();
       };
-      row.append(name, send, copy, kill);
+      buttons.append(view, send, copy, kill);
+      row.appendChild(buttons);
       list.appendChild(row);
     }
   }
@@ -1836,6 +3170,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     if (!gone.length || !confirm(gone.length + ' gönderilmiş kayıt telefondan silinsin mi?')) return;
     for (const meta of gone) await dropSession(meta.sid);
     drawList();
+    drawLast();
   };
 
   let pushing = false;
@@ -1882,10 +3217,19 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   $('optGps').checked = store.get('gps', '') === '1';
   $('optSink').value = store.get('sink', '');
   $('optLayout').value = store.get('layout', '');
+  $('optCap').value = fuelData.cap;
   $('optLayout').onchange = () => store.set('layout', $('optLayout').value.trim());
   $('optAll').onchange = () => store.set('all', $('optAll').checked ? '1' : '');
   $('optGps').onchange = () => store.set('gps', $('optGps').checked ? '1' : '');
   $('optSink').onchange = () => store.set('sink', $('optSink').value.trim());
+  $('optCap').onchange = () => {
+    const cap = parseFloat(String($('optCap').value).replace(',', '.'));
+    if (cap >= 10 && cap <= 150) {
+      fuelData.cap = cap;
+      saveFuel();
+      drawFuel();
+    } else $('optCap').value = fuelData.cap;
+  };
 
   document.addEventListener('visibilitychange', () => {
     if (recorder) recorder.note(document.hidden ? 'hidden' : 'visible');
@@ -1900,9 +3244,26 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     if (recorder && lastAt && Date.now() - lastAt > 5000) draw();
   }, 2000);
 
+  buildTiles();
   setState('idle');
   tail('kwplog ' + CONFIG.build + ' · ' + CONFIG.profile.id + ' rev ' + CONFIG.profile.rev);
-  openDb().then(drawList);
+  openDb().then(async () => {
+    const metas = Array.from(sessions.values()).sort((a, b) => (a.sid < b.sid ? -1 : 1));
+    let changed = false;
+    for (const meta of metas) if (meta.sum) changed = ledgerTrip(meta) || changed;
+    if (changed) saveFuel();
+    drawList();
+    drawFuel();
+    drawLast();
+    // recordings made before this page could summarise them, or cut off by a closed page
+    const todo = metas.filter((meta) => !meta.sum && !meta.open);
+    for (const meta of todo) await queueStudy(meta.sid);
+    if (todo.length) {
+      drawList();
+      drawLast();
+      drawFuel();
+    }
+  });
   if (/[?&]sim\b/.test(location.search)) start(true).catch((error) => tail(String(error)));
 })();
 </script>
