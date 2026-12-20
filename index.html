@@ -182,7 +182,7 @@
 
 <section class="card" id="fuel" aria-label="yakıt ve menzil">
   <h3>YAKIT</h3>
-  <div class="range"><div><span id="fRange">–</span><span class="unit">km menzil</span></div><div class="dim" id="fLevel"></div></div>
+  <div class="range"><div><span id="fRange">–</span><span class="unit" id="fUnit">km menzil</span></div><div class="dim" id="fLevel"></div></div>
   <div class="meter" id="fMeter" hidden><i></i></div>
   <div class="note" id="fNote"></div>
   <div id="fWarn"></div>
@@ -2223,10 +2223,10 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   // ---------------------------------------------------------------- fuel: what is left in the tank
 
   /* The ECU knows the injected quantity, not the tank level. The level is carried forward from the latest reading of
-   * it: a full tank, the gauge, or the fuel warning light once the litres it comes on at are known. From there it
-   * subtracts what the recorded drives burnt and an estimate for engine minutes that the ECU's run counter shows but
-   * no recording saw, and adds fuel bought. A full fill entered with its litres calibrates the estimate (full to full)
-   * and teaches how much was left when the light came on and when it started flashing, which nothing documents. */
+   * it: a full tank, the gauge, or the fuel warning light. From there it subtracts what the recorded drives burnt and
+   * an estimate for engine minutes that the ECU's run counter shows but no recording saw, and adds fuel bought. A full
+   * fill entered with its litres calibrates the estimate (full to full) and teaches how much was left when the light
+   * came on and when it started flashing; the owner's manual gives no figure for either. */
   const DEFAULT_CAP = 44;       // Corsa C tank, litres
   const DEFAULT_L100 = 5.5;     // until 20 km have been recorded
   const DEFAULT_LPM = 0.04;     // litres per engine minute, until ten minutes have been recorded
@@ -2234,6 +2234,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     1: { mark: 'fuel_lamp', kind: 'warning', word: 'yakıt ışığı yandı' },
     2: { mark: 'fuel_blink', kind: 'critical', word: 'yakıt ışığı yanıp sönmeye başladı' },
   };
+  // Litres left at the light and at flashing until the car teaches its own: what owners of this model report.
+  const LAMP_DEFAULT = { 1: 6, 2: 3 };
   MARKER.fuel_lamp = 'YAKIT IŞIĞI YANDI';
   MARKER.fuel_blink = 'YAKIT IŞIĞI YANIP SÖNÜYOR';
   let fuelData = loadFuel();
@@ -2265,21 +2267,24 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     return fuelData.cal.length ? mean(fuelData.cal) : 1;
   }
 
-  /* Litres left when the light comes on (stage 1) or starts flashing (stage 2), once a full fill has taught it. */
+  function lampLearned(stage) {
+    return fuelData.lamp[stage].length > 0;
+  }
+
+  /* Litres left when the light comes on (stage 1) or starts flashing (stage 2): what full fills taught, or until then
+   * the reported figure. */
   function lampLitres(stage) {
-    const seen = fuelData.lamp[stage];
-    return seen && seen.length ? mean(seen) : null;
+    return lampLearned(stage) ? mean(fuelData.lamp[stage]) : LAMP_DEFAULT[stage];
   }
 
   /* Fuel bought, or a gauge reading clearly above the light: the end of a low-fuel episode. A low gauge reading
    * taken while the light is on does not put it out. */
   function clearsLamp(e) {
     if (e.k === 'full' || e.k === 'add') return true;
-    const light = lampLitres(1);
-    return e.k === 'level' && e.litres > (light !== null ? light + 1 : fuelData.cap / 4);
+    return e.k === 'level' && e.litres > lampLitres(1) + 1;
   }
 
-  /* What a reading says is in the tank; null for the light while its litres are not known yet. */
+  /* What a reading says is in the tank; null for an event that is not a reading. */
   function readingLitres(e) {
     if (e.k === 'full') return fuelData.cap;
     if (e.k === 'level') return e.litres;
@@ -2291,6 +2296,14 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     let found = null;
     for (const e of fuelData.log) if (test(e) && (!found || e.at >= found.at)) found = e;
     return found;
+  }
+
+  /* The light's stage at a moment, from the presses kept in the fuel ledger: 0 off, 1 on, 2 flashing. */
+  function lampAt(ms) {
+    const clear = latest((e) => clearsLamp(e) && e.at <= ms);
+    let stage = 0;
+    for (const e of fuelData.log) if (e.k === 'lamp' && e.at <= ms && (!clear || e.at > clear.at)) stage = Math.max(stage, e.stage);
+    return stage;
   }
 
   /* One finished, real drive in the ledger. The ledger outlives the recordings, which get deleted once sent. */
@@ -2380,7 +2393,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     st.level = Math.min(Math.max(readingLitres(anchor) + added - st.rawUsed * factor, 0), f.cap);
     const l100 = st.l100 || DEFAULT_L100;
     st.range = (st.level / l100) * 100;
-    if (!st.lamp && st.lamp1 !== null) st.toLamp = ((st.level - st.lamp1) / l100) * 100;
+    if (!st.lamp) st.toLamp = ((st.level - st.lamp1) / l100) * 100;
     return st;
   }
 
@@ -2457,16 +2470,15 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
 
   /* The light's meaning, what is known about it, and when it is due. */
   function lampNote(st) {
-    if (st.lamp1 === null && st.lamp2 === null) {
-      return 'Işık yanınca IŞIK YANDI, yanıp sönmeye başlayınca IŞIK YANIP SÖNÜYOR. Sonraki DEPO DOLDU’da aldığın litreyi girersen ' +
-        'ışığın kaç litre kala yandığını öğrenir, sonra ışık her yandığında depo tahminini ona göre düzeltir.';
-    }
-    const parts = [];
-    if (st.lamp1 !== null) parts.push('ışık ≈ ' + fmt(st.lamp1, 1) + ' L kala yanıyor');
-    if (st.lamp2 !== null) parts.push('≈ ' + fmt(st.lamp2, 1) + ' L kala yanıp sönüyor');
-    let text = parts.join(', ');
+    const say = (stage, verb) => '≈ ' + fmt(lampLitres(stage), 1) + ' L kala ' + verb + (lampLearned(stage) ? '' : ' (tahmini)');
+    let text = 'Işık ' + say(1, 'yanar') + ', ' + say(2, 'yanıp söner');
     if (ok(st.toLamp) && st.toLamp > 0) text += ' · ≈ ' + fmt(st.toLamp) + ' km sonra yanar';
-    return text.charAt(0).toLocaleUpperCase('tr-TR') + text.slice(1) + '.';
+    text += '.';
+    if (!lampLearned(1) || !lampLearned(2)) {
+      text += ' Tahmini değerler bu modelin kullanıcılarından, kılavuzda litre yok. Işık yandıktan sonraki ilk DEPO DOLDU’da ' +
+        'aldığın litreyi girersen arabandan öğrenir.';
+    }
+    return text;
   }
 
   function drawFuel() {
@@ -2474,18 +2486,22 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     warn.textContent = '';
     if (st.lamp) {
       warn.appendChild(st.lamp.stage === 2
-        ? mark('critical', '✕', 'Yakıt ışığı yanıp sönüyor: depo neredeyse boş, hemen yakıt al. Dizelde depoyu sonuna kadar boşaltma.')
+        ? mark('critical', '✕', 'Yakıt ışığı yanıp sönüyor: depo neredeyse boş, hemen yakıt al. Kalan menzile güvenme; dizelde depoyu sonuna kadar boşaltma.')
         : mark('warning', '▲', 'Yakıt ışığı yanıyor: yedek yakıta geçildi, ilk fırsatta yakıt al.'));
     }
     if (!st.anchor) {
       $('fRange').textContent = '–';
+      $('fUnit').hidden = false;
       $('fLevel').textContent = 'depo durumu bilinmiyor';
       meter.hidden = true;
       $('fNote').textContent = 'Depoyu doldurunca DEPO DOLDU, dolu değilse GÖSTERGE ile seviyeyi gir.' +
         (st.l100 !== null ? ' Ortalama tüketim ' + fmt(st.l100, 1) + ' L/100 km.' : '');
     } else {
-      $('fRange').textContent = '≈ ' + fmt(st.range);
-      $('fLevel').textContent = 'depoda ≈ ' + fmt(st.level, 1) + ' / ' + fmt(st.cap) + ' L';
+      // flashing: the tank is nearly empty, and a range figure would only invite driving on
+      const blink = st.lamp && st.lamp.stage === 2;
+      $('fRange').textContent = blink ? 'HEMEN YAKIT AL' : '≈ ' + fmt(st.range);
+      $('fUnit').hidden = blink;
+      $('fLevel').textContent = 'depoda ≈ ' + fmt(st.level, 1) + ' / ' + fmt(st.cap) + ' L' + (blink ? ' · menzile güvenme' : '');
       meter.hidden = false;
       const level = st.lamp ? LAMP[st.lamp.stage].kind : st.range < 50 ? 'critical' : st.range < 100 ? 'warning' : '';
       meter.className = 'meter' + (level ? ' ' + level : '');
@@ -2493,7 +2509,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       $('fNote').textContent = (st.l100 === null ? 'tüketim henüz ölçülmedi, ' + fmt(DEFAULT_L100, 1) + ' L/100 km varsayıldı'
         : 'ortalama ' + fmt(st.l100, 1) + ' L/100 km, son ' + fmt(st.basisKm) + ' km') +
         (st.cal ? ' · düzeltme ×' + fmt(st.factor, 2) : ' · enjeksiyon miktarından tahmin') +
-        (st.anchor.k === 'lamp' ? ' · yakıt ışığından ölçüldü' : '');
+        (st.anchor.k === 'lamp' ? ' · yakıt ışığına göre' + (lampLearned(st.anchor.stage) ? '' : ', tahmini') : '');
       if (!st.lamp) {
         if (st.range < 50) warn.appendChild(mark('critical', '✕', 'yakıt çok az'));
         else if (st.range < 100) warn.appendChild(mark('warning', '▲', 'yakıt az'));
@@ -2724,7 +2740,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     }
     if (prev && !sample.joined && prev.st === 'run' && sample.st !== 'run' && prev.ign && sample.ign) {
       liveMarks.push({ t: now, kind: 'critical' });
-      flash('MOTOR STOP ETTİ', true);
+      flash('MOTOR STOP ETTİ' + (lampAt(Date.now()) ? ' · yakıt ışığı yanıyor' : ''), true);
     }
     hist.push(sample);
     while (hist.length && hist[0].t < now - LIVE_S - 5) hist.shift();
@@ -2973,6 +2989,13 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     return box;
   }
 
+  /* With the fuel light on, a stall or a failed start may be the fuel system drawing air rather than the fault the
+   * recordings are after, so the summary says so. */
+  function lowFuel(e, digest) {
+    const stage = lampAt(Date.parse(digest.t0) + e.t * 1000);
+    return stage ? 'yakıt ışığı ' + (stage === 2 ? 'yanıp sönüyordu' : 'yanıyordu') + ', yakıt sistemi hava emmiş olabilir' : '';
+  }
+
   function describe(e, digest, firstJoin) {
     const water = (v) => 'su ' + fmt(v) + ' °C';
     switch (e.e) {
@@ -2981,9 +3004,10 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
           ok(e.run_s) ? dur(e.run_s) + ' çalıştı, ' + (END_TR[e.end] || e.end) : '']];
       case 'stall':
         return ['critical', '✕', 'STOP ETTİ', ['çalıştıktan ' + dur(e.ss) + ' sonra', water(e.coolant), 'devir ' + fmt(e.rpm),
-          'yakıt ' + fmt(e.iq) + ' mm³', 'pedal %' + fmt(e.pedal / 2.55)]];
+          'yakıt ' + fmt(e.iq) + ' mm³', 'pedal %' + fmt(e.pedal / 2.55), lowFuel(e, digest)]];
       case 'crank_fail':
-        return ['warning', '▲', 'Marş tutmadı', [fmt(e.crank_s, 1) + ' sn marş', water(e.coolant), 'akü ' + fmt(e.batt, 1) + ' V']];
+        return ['warning', '▲', 'Marş tutmadı', [fmt(e.crank_s, 1) + ' sn marş', water(e.coolant), 'akü ' + fmt(e.batt, 1) + ' V',
+          lowFuel(e, digest)]];
       case 'key_off':
         return ['', '■', 'Kontak kapatıldı', [ok(e.ss) ? 'motor ' + dur(e.ss) + ' çalıştı' : '']];
       case 'ign_on':
@@ -3078,6 +3102,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     const lamps = digest.dtc ? digest.dtc.last.filter((item) => /\/lamp$/.test(item)).map((item) => item.split('/')[0]) : [];
     const badges = el('div', 'badges');
     badges.appendChild(stalls.length ? badge('critical', '✕', stalls.length + ' kez stop etti') : badge('good', '●', 'stop etmedi'));
+    const starved = stalls.concat(ev.filter((e) => e.e === 'crank_fail')).filter((e) => lampAt(t0 + e.t * 1000)).length;
+    if (starved) badges.appendChild(badge('warning', '▲', 'yakıt azken ' + starved + ' stop/marş sorunu'));
     if (fails.length) badges.appendChild(badge('warning', '▲', 'marş ' + fails.length + ' kez tutmadı'));
     if (changes.length || between) badges.appendChild(badge('warning', '▲', 'arıza kodları değişti'));
     else if (digest.dtc) badges.appendChild(badge('good', '●', 'kodlar değişmedi'));
