@@ -30,10 +30,11 @@
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
   .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 8px; }
   .wide { width: 100%; margin-top: 10px; }
-  .small { min-height: 36px; padding: 4px 10px; font-size: 13px; }
+  .small { min-height: 36px; padding: 4px 10px; font-size: 13px; white-space: nowrap; flex-shrink: 0; }
 
   /* A status is an icon in its status colour beside words in the text colour, never colour alone. */
-  .st b, .et b { font-weight: 700; margin-right: 5px; }
+  .st b, .et b, button b { font-weight: 700; margin-right: 5px; }
+  .quiet b { color: var(--dim); }
   .good b { color: var(--good); } .warning b { color: var(--warning); } .serious b { color: var(--serious); }
   .critical b { color: var(--critical); }
   .chip { display: inline-block; font-size: 13px; padding: 3px 9px; border-radius: 999px; background: var(--card);
@@ -185,8 +186,10 @@
   <div class="meter" id="fMeter" hidden><i></i></div>
   <div class="note" id="fNote"></div>
   <div id="fWarn"></div>
+  <div class="note" id="fLampNote"></div>
   <div class="fl"><span class="note" id="fLast"></span><button class="small" id="fUndo" hidden>GERİ AL</button></div>
   <div class="grid3"><button id="fFull">DEPO DOLDU</button><button id="fAdd">YAKIT ALDIM</button><button id="fGauge">GÖSTERGE</button></div>
+  <div class="grid2"><button class="warning" id="fLamp1"><b>▲</b>IŞIK YANDI</button><button class="critical" id="fLamp2"><b>▲</b>IŞIK YANIP SÖNÜYOR</button></div>
 </section>
 
 <section id="wants"></section>
@@ -2118,7 +2121,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         if (live && live.sid === sid) live = null;
         drawList();
         drawLast();
-        drawFuel();
+        draw();
         if (digest && !digest.empty) flash('Yolculuk özeti hazır');
       });
     },
@@ -2152,6 +2155,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     const ev = digest.ev || [], count = (name) => ev.filter((e) => e.e === name).length;
     return { v: 1, src: digest.src, dur_s: digest.dur_s, run_s: digest.trip.run_s, idle_s: digest.trip.idle_s, km: digest.trip.km,
       l: digest.trip.l, l100: digest.trip.l100, starts: count('start'), stalls: count('stall'), fails: count('crank_fail'), dtc_ch: count('dtc_change'),
+      lamp: count('m:fuel_blink') ? 2 : count('m:fuel_lamp') ? 1 : 0,
       dtc_n: digest.dtc ? digest.dtc.n : null, dtc_first: digest.dtc ? digest.dtc.first : null,
       dtc_last: digest.dtc ? digest.dtc.last : null, rc: digest.run_counter_min || null };
   }
@@ -2218,13 +2222,20 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
 
   // ---------------------------------------------------------------- fuel: what is left in the tank
 
-  /* The ECU knows the injected quantity, not the tank level. The level is carried forward from the last time the
-   * driver said what was in the tank (DEPO DOLDU or GÖSTERGE): minus the fuel the recorded drives burnt, minus an
-   * estimate for engine minutes that the ECU's run counter shows but no drive recorded, plus fuel added since.
-   * A full-to-full fill with its litres calibrates the injected-quantity estimate. */
+  /* The ECU knows the injected quantity, not the tank level. The level is carried forward from the latest reading of
+   * it: a full tank, the gauge, or the fuel warning light once the litres it comes on at are known. From there it
+   * subtracts what the recorded drives burnt and an estimate for engine minutes that the ECU's run counter shows but
+   * no recording saw, and adds fuel bought. A full fill entered with its litres calibrates the estimate (full to full)
+   * and teaches how much was left when the light came on and when it started flashing, which nothing documents. */
   const DEFAULT_CAP = 44;       // Corsa C tank, litres
   const DEFAULT_L100 = 5.5;     // until 20 km have been recorded
   const DEFAULT_LPM = 0.04;     // litres per engine minute, until ten minutes have been recorded
+  const LAMP = {
+    1: { mark: 'fuel_lamp', kind: 'warning', word: 'yakıt ışığı yandı' },
+    2: { mark: 'fuel_blink', kind: 'critical', word: 'yakıt ışığı yanıp sönmeye başladı' },
+  };
+  MARKER.fuel_lamp = 'YAKIT IŞIĞI YANDI';
+  MARKER.fuel_blink = 'YAKIT IŞIĞI YANIP SÖNÜYOR';
   let fuelData = loadFuel();
 
   function loadFuel() {
@@ -2233,8 +2244,10 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       data = JSON.parse(store.get('fuel', 'null'));
     } catch (error) { data = null; }
     data = data && typeof data === 'object' ? data : {};
+    const list = (value) => (Array.isArray(value) ? value.filter(ok) : []);
+    const lamp = data.lamp && typeof data.lamp === 'object' ? data.lamp : {};
     return { cap: Number(data.cap) > 0 ? Number(data.cap) : DEFAULT_CAP, log: Array.isArray(data.log) ? data.log : [],
-      cal: Array.isArray(data.cal) ? data.cal : [] };
+      cal: list(data.cal), lamp: { 1: list(lamp[1]), 2: list(lamp[2]) } };
   }
 
   function saveFuel() {
@@ -2246,9 +2259,38 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     store.set('fuel', JSON.stringify(fuelData));
   }
 
+  const mean = (values) => values.reduce((a, b) => a + b, 0) / values.length;
+
   function fuelFactor() {
-    const cal = fuelData.cal;
-    return cal.length ? cal.reduce((a, b) => a + b, 0) / cal.length : 1;
+    return fuelData.cal.length ? mean(fuelData.cal) : 1;
+  }
+
+  /* Litres left when the light comes on (stage 1) or starts flashing (stage 2), once a full fill has taught it. */
+  function lampLitres(stage) {
+    const seen = fuelData.lamp[stage];
+    return seen && seen.length ? mean(seen) : null;
+  }
+
+  /* Fuel bought, or a gauge reading clearly above the light: the end of a low-fuel episode. A low gauge reading
+   * taken while the light is on does not put it out. */
+  function clearsLamp(e) {
+    if (e.k === 'full' || e.k === 'add') return true;
+    const light = lampLitres(1);
+    return e.k === 'level' && e.litres > (light !== null ? light + 1 : fuelData.cap / 4);
+  }
+
+  /* What a reading says is in the tank; null for the light while its litres are not known yet. */
+  function readingLitres(e) {
+    if (e.k === 'full') return fuelData.cap;
+    if (e.k === 'level') return e.litres;
+    if (e.k === 'lamp') return lampLitres(e.stage);
+    return null;
+  }
+
+  function latest(test) {
+    let found = null;
+    for (const e of fuelData.log) if (test(e) && (!found || e.at >= found.at)) found = e;
+    return found;
   }
 
   /* One finished, real drive in the ledger. The ledger outlives the recordings, which get deleted once sent. */
@@ -2264,56 +2306,126 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     return true;
   }
 
-  /* Engine minutes between two drives that no recording saw: the run counter at the next start, minus the counter
-   * at the last drive's first read and that drive's own running time. Counts only after the tank reading. */
-  function unrecorded(prev, nextStart, anchor) {
-    if (!prev || !prev.rc || !ok(nextStart) || prev.end < anchor.at) return 0;
-    const gap = nextStart - prev.rc[0] - (prev.run_s || 0) / 60;
-    return gap >= 3 && gap < 6000 ? gap : 0;
+  const tripsByTime = () => fuelData.log.filter((e) => e.k === 'trip').sort((a, b) => a.at - b.at);
+
+  /* Now, in the form fuel events are kept in: the drive in progress and what it has burnt so far. */
+  function moment() {
+    const cur = live && live.real ? live : null;
+    return { at: Date.now(), liveSid: cur ? cur.sid : null, liveL: cur ? cur.l : 0 };
   }
 
-  function fuelNow() {
-    const f = fuelData, factor = fuelFactor(), cur = live && live.real ? live : null;
-    const trips = f.log.filter((e) => e.k === 'trip').sort((a, b) => a.at - b.at);
-    // consumption from the latest 150 km or so, the drive in progress included
+  /* Raw rates from the latest 150 km or so, the drive in progress included: litres per 100 km and per engine minute. */
+  function rates(trips) {
+    const cur = live && live.real ? live : null;
     let km = cur ? cur.km : 0, raw = cur ? cur.l : 0, run = cur ? cur.run_s : 0;
     for (let i = trips.length - 1; i >= 0 && km < 150; i--) {
       km += trips[i].km || 0;
       raw += trips[i].l || 0;
       run += trips[i].run_s || 0;
     }
-    const st = { factor, cal: f.cal.length, cap: f.cap, basisKm: km, l100: km >= 20 ? (raw / km) * 100 * factor : null, anchor: null };
-    const lpm = run >= 600 ? (raw / run) * 60 : DEFAULT_LPM;
-    for (const e of f.log) if ((e.k === 'full' || e.k === 'level') && (!st.anchor || e.at >= st.anchor.at)) st.anchor = e;
-    const anchor = st.anchor;
-    if (!anchor) return st;
-    let used = 0, unrec = 0, added = 0, prev = null;
-    for (const e of f.log) if (e.k === 'add' && e.at > anchor.at) added += e.add;
+    return { km, l100: km >= 20 ? (raw / km) * 100 : null, lpm: run >= 600 ? (raw / run) * 60 : DEFAULT_LPM };
+  }
+
+  /* Engine minutes between two drives that no recording saw: the run counter at the next start, minus the counter at
+   * the earlier drive's first read and that drive's own running time. */
+  function unrecorded(prev, nextStart) {
+    if (!prev || !prev.rc || !ok(nextStart)) return 0;
+    const gap = nextStart - prev.rc[0] - (prev.run_s || 0) / 60;
+    return gap >= 3 && gap < 6000 ? gap : 0;
+  }
+
+  /* Raw litres (before calibration) burnt between two moments, and the unrecorded engine minutes among them. A fuel
+   * event keeps the drive in progress and what it had burnt when it was entered, so a reading taken mid-drive splits
+   * that drive exactly; other drives count with the share of their time inside the window. */
+  function burnt(from, to, trips) {
+    let used = 0, unrec = 0, prev = null, liveDone = false;
     for (const trip of trips) {
-      if (trip.end > anchor.at) {
-        // a drive the tank reading fell into counts with the share of its time that came after the reading
-        used += (trip.l || 0) * (trip.at >= anchor.at ? 1 : (trip.end - anchor.at) / Math.max(trip.end - trip.at, 1));
-        unrec += unrecorded(prev, trip.rc ? trip.rc[0] : NaN, anchor);
+      if (trip.at >= to.at) break;
+      if (trip.end > from.at || trip.sid === from.liveSid) {
+        let part;
+        if (trip.sid === from.liveSid && trip.sid === to.liveSid) part = to.liveL - from.liveL;
+        else if (trip.sid === from.liveSid) part = trip.l - from.liveL;
+        else if (trip.sid === to.liveSid) part = to.liveL;
+        else part = trip.l * Math.min(Math.max((Math.min(trip.end, to.at) - Math.max(trip.at, from.at)) / Math.max(trip.end - trip.at, 1), 0), 1);
+        used += Math.max(part || 0, 0);
+        if (prev && prev.end >= from.at) unrec += unrecorded(prev, trip.rc ? trip.rc[0] : NaN);
+        if (trip.sid === to.liveSid) liveDone = true;
       }
       prev = trip;
     }
-    if (cur) {
-      used += cur.l - (anchor.liveSid === cur.sid ? anchor.liveL || 0 : 0);
-      if (cur.rc0 !== null) unrec += unrecorded(prev, cur.rc0, anchor);
+    // the drive in progress, until its recording is closed and in the ledger
+    if (live && live.real && to.liveSid === live.sid && !liveDone) {
+      used += Math.max(to.liveL - (from.liveSid === live.sid ? from.liveL : 0), 0);
+      if (prev && prev.end >= from.at && live.rc0 !== null) unrec += unrecorded(prev, live.rc0);
     }
-    st.rawUsed = used + unrec * lpm;
+    return { used, unrec };
+  }
+
+  function fuelNow() {
+    const f = fuelData, factor = fuelFactor(), trips = tripsByTime(), rate = rates(trips);
+    const st = { factor, cal: f.cal.length, cap: f.cap, basisKm: rate.km, l100: rate.l100 === null ? null : rate.l100 * factor,
+      lamp1: lampLitres(1), lamp2: lampLitres(2), anchor: latest((e) => readingLitres(e) !== null), lamp: null };
+    // the warning light: its highest stage since fuel was last bought
+    const clear = latest(clearsLamp);
+    for (const e of f.log) if (e.k === 'lamp' && (!clear || e.at > clear.at) && (!st.lamp || e.stage >= st.lamp.stage)) st.lamp = e;
+    const anchor = st.anchor;
+    if (!anchor) return st;
+    const use = burnt(anchor, moment(), trips);
+    let added = 0;
+    for (const e of f.log) if (e.k === 'add' && e.at > anchor.at) added += e.add;
+    st.rawUsed = use.used + use.unrec * rate.lpm;
     st.added = added;
-    st.unrec = unrec;
-    st.unrecL = unrec * lpm * factor;
-    const start = anchor.k === 'full' ? f.cap : anchor.litres;
-    st.level = Math.min(Math.max(start + added - st.rawUsed * factor, 0), f.cap);
-    st.range = (st.level / (st.l100 || DEFAULT_L100)) * 100;
+    st.unrec = use.unrec;
+    st.unrecL = use.unrec * rate.lpm * factor;
+    st.level = Math.min(Math.max(readingLitres(anchor) + added - st.rawUsed * factor, 0), f.cap);
+    const l100 = st.l100 || DEFAULT_L100;
+    st.range = (st.level / l100) * 100;
+    if (!st.lamp && st.lamp1 !== null) st.toLamp = ((st.level - st.lamp1) / l100) * 100;
     return st;
+  }
+
+  /* A full fill with its litres: full to full it calibrates the estimate, and it tells how much was left when the
+   * warning light came on and when it started flashing since the previous fill. */
+  function learnFromFill(event, pumped, notes) {
+    const f = fuelData, trips = tripsByTime(), rate = rates(trips), now = moment();
+    const addedAfter = (at) => f.log.reduce((sum, e) => (e.k === 'add' && e.at > at ? sum + e.add : sum), 0);
+    const raw = (from) => {
+      const use = burnt(from, now, trips);
+      return use.used + use.unrec * rate.lpm;
+    };
+    const full = latest((e) => e.k === 'full');
+    if (full) {
+      const used = raw(full), ratio = (addedAfter(full.at) + pumped) / used;
+      if (used >= 5 && ratio > 0.5 && ratio < 2) {
+        event.cal = Math.round(ratio * 1000) / 1000;
+        f.cal.push(event.cal);
+        if (f.cal.length > 4) f.cal.shift();
+        notes.push('düzeltme ×' + fmt(fuelFactor(), 2));
+      }
+    }
+    // the first press of each stage in this low-fuel episode is when the light changed
+    const clear = latest(clearsLamp), factor = fuelFactor(), first = {};
+    for (const e of f.log) {
+      if (e.k === 'lamp' && (!clear || e.at > clear.at) && (!first[e.stage] || e.at < first[e.stage].at)) first[e.stage] = e;
+    }
+    for (const stage of [1, 2]) {
+      const e = first[stage];
+      if (!e) continue;
+      // in the tank just before this fill, plus what was burnt since the light, minus what was bought since
+      const left = f.cap - pumped + raw(e) * factor - addedAfter(e.at);
+      if (!(left >= 0 && left < f.cap / 2)) continue;
+      const value = Math.round(left * 10) / 10;
+      f.lamp[stage].push(value);
+      if (f.lamp[stage].length > 4) f.lamp[stage].shift();
+      (event.taught = event.taught || []).push([stage, value]);
+      notes.push((stage === 2 ? 'yanıp sönme ' : 'ışık ') + fmt(value, 1) + ' L kala');
+    }
   }
 
   function fuelWord(e) {
     if (e.k === 'full') return 'depo dolduruldu' + (e.add ? ', ' + fmt(e.add, 1) + ' L' : '');
     if (e.k === 'add') return fmt(e.add, 1) + ' L yakıt alındı';
+    if (e.k === 'lamp') return LAMP[e.stage] ? LAMP[e.stage].word : 'yakıt ışığı';
     return 'göstergeye göre ' + fmt(e.litres, 1) + ' L';
   }
 
@@ -2323,13 +2435,14 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   }
 
   function fuelEvent(event) {
-    if (live && live.real) {
-      event.liveSid = live.sid;   // what the drive in progress burnt so far came before this reading
-      event.liveL = live.l;
+    const now = moment();
+    if (now.liveSid) {
+      event.liveSid = now.liveSid;   // the drive in progress, and what it had burnt when this was entered
+      event.liveL = now.liveL;
     }
     fuelData.log.push(event);
     saveFuel();
-    drawFuel();
+    draw();
   }
 
   function parseLevel(text, cap) {
@@ -2342,9 +2455,28 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     return n <= 1 ? cap * n : Math.min(n, cap);
   }
 
+  /* The light's meaning, what is known about it, and when it is due. */
+  function lampNote(st) {
+    if (st.lamp1 === null && st.lamp2 === null) {
+      return 'Işık yanınca IŞIK YANDI, yanıp sönmeye başlayınca IŞIK YANIP SÖNÜYOR. Sonraki DEPO DOLDU’da aldığın litreyi girersen ' +
+        'ışığın kaç litre kala yandığını öğrenir, sonra ışık her yandığında depo tahminini ona göre düzeltir.';
+    }
+    const parts = [];
+    if (st.lamp1 !== null) parts.push('ışık ≈ ' + fmt(st.lamp1, 1) + ' L kala yanıyor');
+    if (st.lamp2 !== null) parts.push('≈ ' + fmt(st.lamp2, 1) + ' L kala yanıp sönüyor');
+    let text = parts.join(', ');
+    if (ok(st.toLamp) && st.toLamp > 0) text += ' · ≈ ' + fmt(st.toLamp) + ' km sonra yanar';
+    return text.charAt(0).toLocaleUpperCase('tr-TR') + text.slice(1) + '.';
+  }
+
   function drawFuel() {
     const st = fuelNow(), meter = $('fMeter'), warn = $('fWarn');
     warn.textContent = '';
+    if (st.lamp) {
+      warn.appendChild(st.lamp.stage === 2
+        ? mark('critical', '✕', 'Yakıt ışığı yanıp sönüyor: depo neredeyse boş, hemen yakıt al. Dizelde depoyu sonuna kadar boşaltma.')
+        : mark('warning', '▲', 'Yakıt ışığı yanıyor: yedek yakıta geçildi, ilk fırsatta yakıt al.'));
+    }
     if (!st.anchor) {
       $('fRange').textContent = '–';
       $('fLevel').textContent = 'depo durumu bilinmiyor';
@@ -2355,41 +2487,40 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       $('fRange').textContent = '≈ ' + fmt(st.range);
       $('fLevel').textContent = 'depoda ≈ ' + fmt(st.level, 1) + ' / ' + fmt(st.cap) + ' L';
       meter.hidden = false;
-      meter.className = 'meter' + (st.range < 50 ? ' critical' : st.range < 100 ? ' warning' : '');
+      const level = st.lamp ? LAMP[st.lamp.stage].kind : st.range < 50 ? 'critical' : st.range < 100 ? 'warning' : '';
+      meter.className = 'meter' + (level ? ' ' + level : '');
       meter.firstChild.style.width = (st.level / st.cap) * 100 + '%';
       $('fNote').textContent = (st.l100 === null ? 'tüketim henüz ölçülmedi, ' + fmt(DEFAULT_L100, 1) + ' L/100 km varsayıldı'
         : 'ortalama ' + fmt(st.l100, 1) + ' L/100 km, son ' + fmt(st.basisKm) + ' km') +
-        (st.cal ? ' · düzeltme ×' + fmt(st.factor, 2) : ' · enjeksiyon miktarından tahmin');
-      if (st.range < 50) warn.appendChild(mark('critical', '✕', 'yakıt çok az'));
-      else if (st.range < 100) warn.appendChild(mark('warning', '▲', 'yakıt az'));
+        (st.cal ? ' · düzeltme ×' + fmt(st.factor, 2) : ' · enjeksiyon miktarından tahmin') +
+        (st.anchor.k === 'lamp' ? ' · yakıt ışığından ölçüldü' : '');
+      if (!st.lamp) {
+        if (st.range < 50) warn.appendChild(mark('critical', '✕', 'yakıt çok az'));
+        else if (st.range < 100) warn.appendChild(mark('warning', '▲', 'yakıt az'));
+        if (ok(st.toLamp) && st.toLamp <= 0) warn.appendChild(mark('warning', '▲', 'tahmine göre ışık yanmış olmalı; yandıysa IŞIK YANDI’ya bas'));
+      }
       if (st.unrec >= 3) {
         warn.appendChild(mark('warning', '▲', 'kayıtsız motor çalışması ' + Math.round(st.unrec) + ' dk, ≈' + fmt(st.unrecL, 1) + ' L düşüldü'));
       }
     }
+    $('fLampNote').textContent = lampNote(st);
     const last = lastFuelEvent();
     $('fLast').textContent = last ? 'son: ' + fuelWord(last) + ' · ' + day(last.at) + ' ' + clock(last.at) : '';
     $('fUndo').hidden = !last;
+    return st;
   }
 
   $('fFull').onclick = () => {
-    const answer = prompt('Depo ağzına kadar doldu.\nKaç litre aldın? (düzeltme için; bilmiyorsan boş bırak)', '');
+    const answer = prompt('Depo ağzına kadar doldu.\nKaç litre aldın? (düzeltme ve ışığın litresi için; bilmiyorsan boş bırak)', '');
     if (answer === null) return;
     const pumped = parseFloat(String(answer).replace(',', '.'));
-    const st = fuelNow(), event = { k: 'full', at: Date.now() };
-    if (ok(pumped) && pumped > 0) {
+    const event = { k: 'full', at: Date.now() }, notes = [];
+    if (ok(pumped) && pumped > 0 && pumped <= fuelData.cap * 1.2) {
       event.add = pumped;
-      // full to full: what went in is what was burnt, which calibrates the estimate
-      if (st.anchor && st.anchor.k === 'full' && st.rawUsed >= 5) {
-        const ratio = (st.added + pumped) / st.rawUsed;
-        if (ratio > 0.5 && ratio < 2) {
-          event.cal = Math.round(ratio * 1000) / 1000;
-          fuelData.cal.push(event.cal);
-          if (fuelData.cal.length > 4) fuelData.cal.shift();
-        }
-      }
+      learnFromFill(event, pumped, notes);
     }
     fuelEvent(event);
-    flash(event.cal ? 'Depo dolu · düzeltme ×' + fmt(fuelFactor(), 2) : 'Depo dolu olarak işaretlendi');
+    flash(['Depo dolu'].concat(notes).join(' · '));
   };
   $('fAdd').onclick = () => {
     const answer = prompt('Kaç litre yakıt aldın?', '');
@@ -2404,7 +2535,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     else flash('Kaydedildi; menzil için depo durumunu da gir', true);
   };
   $('fGauge').onclick = () => {
-    const answer = prompt('Göstergedeki yakıt: 1/4, 1/2, 3/4 gibi kesir ya da litre (örn. 20)', '1/2');
+    const answer = prompt('Göstergedeki yakıt: 1/4, 3/8, 1/2 gibi kesir ya da litre (örn. 20)', '1/2');
     if (answer === null) return;
     const litres = parseLevel(answer, fuelData.cap);
     if (litres === null) {
@@ -2414,16 +2545,32 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     fuelEvent({ k: 'level', at: Date.now(), litres: Math.round(litres * 10) / 10 });
     flash('Depoda ' + fmt(litres, 1) + ' L olarak işaretlendi');
   };
+
+  /* The warning light, as the driver sees it: also a marker in the recording when one is open. */
+  function lampSeen(stage) {
+    const st = fuelNow(), event = { k: 'lamp', stage, at: Date.now() };
+    if (st.anchor) event.est = Math.round(st.level * 10) / 10;   // what the estimate said then, kept for comparison
+    if (recorder && recorder.mark(LAMP[stage].mark) && lastSample) liveMarks.push({ t: lastSample.t, kind: LAMP[stage].kind });
+    fuelEvent(event);
+    const known = lampLitres(stage);
+    if (stage === 2) flash('HEMEN YAKIT AL · depo neredeyse boş', true);
+    else flash('Yakıt ışığı kaydedildi' + (known !== null ? ' · ≈ ' + fmt(known, 1) + ' L kaldı' : ' · ilk fırsatta yakıt al'));
+  }
+  $('fLamp1').onclick = () => lampSeen(1);
+  $('fLamp2').onclick = () => lampSeen(2);
+
   $('fUndo').onclick = () => {
     const last = lastFuelEvent();
     if (!last || !confirm('Son yakıt işlemi geri alınsın mı?\n' + fuelWord(last))) return;
     fuelData.log.splice(fuelData.log.lastIndexOf(last), 1);
-    if (last.cal !== undefined) {
-      const index = fuelData.cal.lastIndexOf(last.cal);
-      if (index >= 0) fuelData.cal.splice(index, 1);
-    }
+    const drop = (list, value) => {
+      const index = list.lastIndexOf(value);
+      if (index >= 0) list.splice(index, 1);
+    };
+    if (last.cal !== undefined) drop(fuelData.cal, last.cal);
+    for (const [stage, value] of last.taught || []) drop(fuelData.lamp[stage], value);
     saveFuel();
-    drawFuel();
+    draw();
   };
 
   // ---------------------------------------------------------------- Bluetooth LE link
@@ -2593,9 +2740,9 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     document.body.classList.toggle('live', on);
     $('info').textContent = [recorder && link ? link.name : '', meta ? meta.blocks + ' blok' : '',
       meta && rate ? fmt(rate, 1) + ' blok/sn' : ''].filter(Boolean).join(' · ');
-    drawChips(on ? s : null);
+    const fuel = drawFuel();
+    drawChips(on ? s : null, fuel);
     drawWants(on ? s : null);
-    drawFuel();
     if (!on) return;
     $('rpm').textContent = fmt(s.rpm);
     $('rpmbar').firstChild.style.width = Math.min(Math.max(s.rpm / 4500, 0), 1) * 100 + '%';
@@ -2606,9 +2753,13 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     drawTripLine(s);
   }
 
-  function drawChips(s) {
+  function drawChips(s, fuel) {
     const host = $('chips');
     host.textContent = '';
+    if (fuel.lamp) {
+      host.appendChild(fuel.lamp.stage === 2 ? badge('critical', '✕', 'yakıt ışığı yanıp sönüyor · hemen yakıt al')
+        : badge('warning', '▲', 'yakıt ışığı yanıyor' + (fuel.anchor ? ' · ≈ ' + fmt(fuel.range) + ' km' : '')));
+    }
     if (recorder && !lock) host.appendChild(badge('warning', '▲', 'ekran açık kalmıyor'));
     if (live && !live.real) host.appendChild(badge('', '', 'deneme modu'));
     if (!s) return;
@@ -2784,10 +2935,14 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   function eventMarks(ev) {
     const marks = [];
     for (const e of ev) {
-      if (e.e === 'stall') marks.push({ t: e.t, kind: 'critical', label: 'STOP' });
-      else if (e.e === 'crank_fail') marks.push({ t: e.t, kind: 'warning', label: 'marş' });
-      else if (e.e === 'dtc_change') marks.push({ t: e.t, kind: 'warning', label: 'kod' });
-      else if (e.e.indexOf('m:') === 0) marks.push({ t: e.t, kind: 'note', label: lower((MARKER[e.e.slice(2)] || e.e.slice(2)).split(' ')[0]) });
+      if (e.e === 'stall') marks.push({ t: e.t, kind: 'critical', label: 'STOP', word: 'stop etti' });
+      else if (e.e === 'crank_fail') marks.push({ t: e.t, kind: 'warning', label: 'marş', word: 'marş tutmadı' });
+      else if (e.e === 'dtc_change') marks.push({ t: e.t, kind: 'warning', label: 'kod', word: 'kod değişti' });
+      else if (e.e === 'm:fuel_lamp') marks.push({ t: e.t, kind: 'warning', label: 'ışık', word: 'yakıt ışığı yandı' });
+      else if (e.e === 'm:fuel_blink') marks.push({ t: e.t, kind: 'critical', label: 'ışık!', word: 'yakıt ışığı yanıp söndü' });
+      else if (e.e.indexOf('m:') === 0) {
+        marks.push({ t: e.t, kind: 'note', label: lower((MARKER[e.e.slice(2)] || e.e.slice(2)).split(' ')[0]), word: 'gözlem' });
+      }
     }
     return marks;
   }
@@ -2812,10 +2967,9 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       item.append(el('i', 'sw ' + st), document.createTextNode(ST_TR[st]));
       box.appendChild(item);
     }
-    const kinds = new Set(lane.events.map((e) => e.kind));
-    if (kinds.has('critical')) box.appendChild(mark('critical', '▲', 'stop etti'));
-    if (kinds.has('warning')) box.appendChild(mark('warning', '▲', 'marş tutmadı / kod değişti'));
-    if (kinds.has('note')) box.appendChild(mark('', '▲', 'gözlem'));
+    const words = new Map();
+    for (const e of lane.events) if (!words.has(e.word)) words.set(e.word, e.kind);
+    for (const [word, kind] of words) box.appendChild(mark(kind === 'note' ? 'quiet' : kind, '▲', word));
     return box;
   }
 
@@ -2842,6 +2996,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       case 'dtc_change':
         return ['warning', '▲', 'Arıza kodları değişti', [diffText(e)]];
       default:
+        if (e.e === 'm:fuel_lamp') return ['warning', '▲', 'Yakıt ışığı yandı', ['yedek yakıta geçildi, ilk fırsatta yakıt al']];
+        if (e.e === 'm:fuel_blink') return ['critical', '✕', 'Yakıt ışığı yanıp sönmeye başladı', ['depo neredeyse boş, hemen yakıt al']];
         if (e.e.indexOf('m:') === 0) {
           const name = e.e.slice(2);
           return ['', '✎', name === 'note' ? 'Not' : MARKER[name] || name, [e.x || '']];
@@ -2927,6 +3083,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     else if (digest.dtc) badges.appendChild(badge('good', '●', 'kodlar değişmedi'));
     else badges.appendChild(badge('', '', 'kod listesi okunmadı'));
     if (lamps.length) badges.appendChild(badge('warning', '▲', 'lamba yakan: ' + lamps.join(' ')));
+    if (ev.some((e) => e.e === 'm:fuel_blink')) badges.appendChild(badge('critical', '✕', 'yakıt ışığı yanıp söndü'));
+    else if (ev.some((e) => e.e === 'm:fuel_lamp')) badges.appendChild(badge('warning', '▲', 'yakıt ışığı yandı'));
     box.appendChild(badges);
 
     let lane = null;
@@ -3133,11 +3291,12 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       open.append(el('span', 'rwhen', (ok(at) ? day(at) + ' ' + clock(at) : meta.sid) + (sum && sum.src === 'demo' ? ' · deneme' : '')), info);
       open.onclick = () => openSheet(meta.sid);
       row.appendChild(open);
-      if (sum && !sum.empty && (sum.stalls || sum.fails || sum.dtc_ch)) {
+      if (sum && !sum.empty && (sum.stalls || sum.fails || sum.dtc_ch || sum.lamp)) {
         const badges = el('div', 'badges');
         if (sum.stalls) badges.appendChild(badge('critical', '✕', sum.stalls + ' kez stop'));
         if (sum.fails) badges.appendChild(badge('warning', '▲', 'marş tutmadı ×' + sum.fails));
         if (sum.dtc_ch) badges.appendChild(badge('warning', '▲', 'kod değişti'));
+        if (sum.lamp) badges.appendChild(sum.lamp === 2 ? badge('critical', '✕', 'yakıt ışığı yanıp söndü') : badge('warning', '▲', 'yakıt ışığı yandı'));
         row.appendChild(badges);
       }
       const buttons = el('div', 'rbtn'), view = el('button', '', 'ÖZET'), send = el('button', '', 'GÖNDER');
@@ -3227,7 +3386,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     if (cap >= 10 && cap <= 150) {
       fuelData.cap = cap;
       saveFuel();
-      drawFuel();
+      draw();
     } else $('optCap').value = fuelData.cap;
   };
 
@@ -3253,7 +3412,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     for (const meta of metas) if (meta.sum) changed = ledgerTrip(meta) || changed;
     if (changed) saveFuel();
     drawList();
-    drawFuel();
+    draw();
     drawLast();
     // recordings made before this page could summarise them, or cut off by a closed page
     const todo = metas.filter((meta) => !meta.sum && !meta.open);
@@ -3261,7 +3420,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     if (todo.length) {
       drawList();
       drawLast();
-      drawFuel();
+      draw();
     }
   });
   if (/[?&]sim\b/.test(location.search)) start(true).catch((error) => tail(String(error)));
