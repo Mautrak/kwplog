@@ -1,0 +1,1910 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex, nofollow">
+<title>kwplog</title>
+<style>
+  :root { --bg: #0b0d10; --fg: #d7dde4; --dim: #7d8793; --line: #232a33; --ok: #3fb950; --warn: #d29922; --bad: #f85149; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; padding: 12px 12px 40px; background: var(--bg); color: var(--fg);
+    font: 15px/1.35 ui-monospace, Menlo, Consolas, monospace; -webkit-text-size-adjust: 100%; }
+  button { font: inherit; color: var(--fg); background: #161b22; border: 1px solid var(--line); border-radius: 8px;
+    min-height: 52px; padding: 8px 12px; touch-action: manipulation; }
+  button:active { background: #263040; }
+  button[disabled] { opacity: .4; }
+  #state { font-size: 20px; font-weight: 700; }
+  #state.rec { color: var(--ok); } #state.wait, #state.setup { color: var(--warn); } #state.link { color: var(--bad); }
+  #info, .dim { color: var(--dim); }
+  #live { margin: 10px 0; padding: 8px; border: 1px solid var(--line); border-radius: 8px; white-space: pre-wrap; min-height: 64px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
+  #go { width: 100%; min-height: 64px; font-size: 18px; font-weight: 700; }
+  #wants div { padding: 6px 8px; margin: 4px 0; border-left: 3px solid var(--warn); background: #14181e; }
+  #wants div.done { border-color: var(--ok); color: var(--dim); }
+  #list div { display: grid; grid-template-columns: 1fr auto auto auto; gap: 6px; align-items: center; padding: 6px 0;
+    border-top: 1px solid var(--line); }
+  #list button { min-height: 40px; padding: 4px 10px; }
+  h2 { font-size: 13px; color: var(--dim); margin: 18px 0 4px; font-weight: 400; letter-spacing: .08em; }
+  input[type=text] { width: 100%; font: inherit; color: var(--fg); background: #0f1319; border: 1px solid var(--line);
+    border-radius: 6px; padding: 8px; }
+  label { display: block; margin: 8px 0; }
+  #tail { color: var(--dim); font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+  #flash { position: fixed; left: 12px; right: 12px; bottom: 12px; padding: 10px; border-radius: 8px; background: #1f6f3a;
+    color: #fff; text-align: center; display: none; }
+</style>
+</head>
+<body>
+<div><span id="state">HAZIR</span> <span id="info"></span></div>
+<pre id="live"></pre>
+<button id="go">BAĞLAN</button>
+<div id="wants"></div>
+<h2>GÖZLEM (kayda zaman damgasıyla düşer)</h2>
+<div class="row" id="marks"></div>
+<h2>KAYITLAR</h2>
+<div id="list"></div>
+<div class="row"><button id="shareAll">HEPSİNİ GÖNDER</button><button id="wipe">GÖNDERİLENLERİ SİL</button></div>
+<details>
+  <summary class="dim">ayar</summary>
+  <label><input type="checkbox" id="optAll"> listede tüm Bluetooth cihazlarını göster</label>
+  <label><input type="checkbox" id="optGps"> konum ve hız da kaydedilsin</label>
+  <label>özel BLE düzeni: servis,bildirim,yazma (boşsa bilinenler denenir)<input type="text" id="optLayout" placeholder="fff0,fff1,fff2" autocapitalize="off" autocorrect="off"></label>
+  <label>canlı aktarım adresi (https, boşsa kapalı)<input type="text" id="optSink" placeholder="https://..." autocapitalize="off" autocorrect="off"></label>
+  <button id="demo">DENEME MODU (arabasız)</button>
+</details>
+<pre id="tail"></pre>
+<div id="flash"></div>
+
+<script>/* kwplog core. One file, no dependencies, runs unchanged in the phone page and in node.
+ *
+ * Recording side: Elm (prompt-framed exchanges over any byte link), Kwp (read-only KWP2000 requests), Recorder (the
+ * loop that turns a car into raw session lines) and SimElm (an adapter emulator for tests and the page's demo mode).
+ * Reading side: compileProfile and Tracker (bytes to named samples with engine state), compileCase and analyze (one
+ * session to a digest with events and clues), caseView (all digests to the hypothesis ledger).
+ *
+ * The recorder keeps every live block as raw hex, so every rule can be rewritten later and replayed over old drives.
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.KWPLOG = factory();
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  const FORMAT = 'kwplog/1';
+  const JOIN_S = 8;      // a longer hole between blocks breaks engine-state continuity
+  const WIN_GAP_S = 3;   // blocks further apart than this never share a rule window
+  const HEX = '0123456789abcdef';
+
+  function hex(bytes) {
+    let text = '';
+    for (let i = 0; i < bytes.length; i++) text += HEX[bytes[i] >> 4] + HEX[bytes[i] & 15];
+    return text;
+  }
+
+  function unhex(text) {
+    const out = new Uint8Array(text.length >> 1);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(text.substr(i * 2, 2), 16);
+    return out;
+  }
+
+  function ascii(text) {
+    const out = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) out[i] = text.charCodeAt(i) & 0xff;
+    return out;
+  }
+
+  function r2(value) {
+    return typeof value === 'number' && isFinite(value) ? Math.round(value * 100) / 100 : value;
+  }
+
+  function stamp(date) {
+    const two = (n) => (n < 10 ? '0' : '') + n;
+    return date.getFullYear() + two(date.getMonth() + 1) + two(date.getDate()) + '-' + two(date.getHours()) +
+      two(date.getMinutes()) + two(date.getSeconds());
+  }
+
+  // ---------------------------------------------------------------- ELM327 text protocol
+
+  const NOTE = /^(SEARCHING|BUS INIT: ?(\.\.\.)?OK|OK$)/;
+
+  function checksum(frame, end) {
+    let sum = 0;
+    for (let i = 0; i < end; i++) sum += frame[i];
+    return sum & 0xff;
+  }
+
+  /* One K-line frame with headers on: format, target, source, [length], payload, checksum. */
+  function klineMessage(frame) {
+    const short = frame[0] & 0x3f;
+    if (!(frame[0] & 0xc0)) return { ecu: frame[2], p: frame.subarray(3, frame.length - 1), ok: true };
+    const start = short ? 3 : 4, length = short || frame[3], end = start + length;
+    return { ecu: frame[2], p: frame.subarray(start, Math.min(end, frame.length)),
+      ok: frame.length === end + 1 && checksum(frame, end) === frame[end] };
+  }
+
+  function parseKline(lines) {
+    const out = { msgs: [], errs: [], notes: [] };
+    for (const line of lines) {
+      let text = line.trim().toUpperCase();
+      const cut = text.indexOf('<');
+      if (cut >= 0) {
+        out.errs.push(text.slice(cut + 1).trim());
+        text = text.slice(0, cut);
+      }
+      const compact = text.replace(/\s+/g, '');
+      if (!compact) continue;
+      if (/^[0-9A-F]+$/.test(compact) && compact.length % 2 === 0) {
+        const frame = unhex(compact);
+        if (frame.length >= 4) out.msgs.push(klineMessage(frame));
+        else out.errs.push('short frame ' + compact);
+      } else if (NOTE.test(text)) out.notes.push(text);
+      else out.errs.push(text);
+    }
+    // 7F xx 78 is "response pending"; the real answer, when it came, is in the same batch.
+    const final = out.msgs.filter((m) => !(m.p.length >= 3 && m.p[0] === 0x7f && m.p[2] === 0x78));
+    if (final.length) out.msgs = final;
+    return out;
+  }
+
+  class ElmTimeout extends Error {}
+  class LinkLost extends Error {}
+
+  /* link: { write(Uint8Array) -> Promise, onData, onLost }. The Elm sets onData and onLost. */
+  class Elm {
+    constructor(link, opt) {
+      opt = opt || {};
+      this.link = link;
+      this.now = opt.now || (() => Date.now());
+      this.scale = opt.scale || 1;
+      this.trace = opt.trace || null;
+      this.buf = '';
+      this.wake = null;
+      this.lost = false;
+      this.needsSetup = true;
+      this.resetCommand = 'ATZ';
+      this.info = {};
+      link.onData = (bytes) => {
+        for (let i = 0; i < bytes.length; i++) if (bytes[i]) this.buf += String.fromCharCode(bytes[i]);
+        if (this.wake && this.buf.indexOf('>') >= 0) this.wake(true);
+      };
+      link.onLost = () => {
+        this.lost = true;
+        if (this.wake) this.wake('lost');
+      };
+    }
+
+    /* After the host re-attached the link. Adapter settings may be gone, so they are sent again. */
+    revive() {
+      this.lost = false;
+      this.buf = '';
+      this.needsSetup = true;
+    }
+
+    _prompt(ms) {
+      if (this.lost) return Promise.resolve('lost');
+      if (this.buf.indexOf('>') >= 0) return Promise.resolve(true);
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this.wake = null;
+          resolve(false);
+        }, ms * this.scale);
+        this.wake = (how) => {
+          clearTimeout(timer);
+          this.wake = null;
+          resolve(how);
+        };
+      });
+    }
+
+    async _send(text) {
+      if (this.lost) throw new LinkLost('link down');
+      try {
+        await this.link.write(ascii(text));
+      } catch (error) {
+        this.lost = true;
+        throw new LinkLost(String((error && error.message) || error));
+      }
+    }
+
+    async exchange(command, timeout) {
+      timeout = timeout || 3000;
+      this.buf = '';
+      const started = this.now();
+      await this._send(command + '\r');
+      const got = await this._prompt(timeout);
+      if (got === 'lost') throw new LinkLost('link dropped during ' + command);
+      if (!got) {
+        if (this.trace) this.trace({ tx: command, partial: this.buf, timeout });
+        await this._resync();
+        throw new ElmTimeout(command + ': no prompt in ' + timeout + ' ms');
+      }
+      const lines = this.buf.slice(0, this.buf.indexOf('>')).split(/[\r\n]+/).map((l) => l.trim()).filter(Boolean);
+      if (lines.length && lines[0].replace(/ /g, '') === command.replace(/ /g, '')) lines.shift();  // echo
+      if (this.trace) this.trace({ tx: command, rx: lines, ms: Math.round(this.now() - started) });
+      if (command !== 'ATZ' && command !== 'ATI' &&
+          lines.some((l) => l.indexOf('LV RESET') >= 0 || l.indexOf('ELM327') === 0)) this.needsSetup = true;
+      return lines;
+    }
+
+    /* Any byte aborts a running command; wait briefly for the prompt that follows. */
+    async _resync() {
+      try {
+        await this._send('\r');
+      } catch (error) {
+        return;
+      }
+      this.buf = '';
+      await this._prompt(1000);
+    }
+
+    async setup() {
+      this.info.banner = (await this.exchange(this.resetCommand, 6000)).join(' ');
+      for (const command of ['ATE0', 'ATL0', 'ATS0', 'ATH1']) await this.exchange(command);
+      this.info.id = (await this.exchange('ATI')).join(' ');
+      this.info.chip = (await this.exchange('STI')).join(' ');
+      this.needsSetup = false;
+      return this.info;
+    }
+
+    async voltage() {
+      const match = /(\d+(?:\.\d+)?)\s*V/i.exec((await this.exchange('ATRV')).join(' '));
+      return match ? parseFloat(match[1]) : null;
+    }
+  }
+
+  // ---------------------------------------------------------------- KWP2000, read services only
+
+  const READ_ONLY = /^(18|1A|21)[0-9A-F]{2,10}$/;
+
+  class Kwp {
+    constructor(elm, ecu) {
+      this.elm = elm;
+      this.ecu = ecu;
+      this.liveCmd = ecu.live;
+      this.liveProven = false;
+      const request = ecu.live_fallback;
+      this.liveReply = [parseInt(request.slice(0, 2), 16) + 0x40, parseInt(request.slice(2, 4), 16)];
+    }
+
+    /* Fast init to the ECU's physical address. False when it does not answer, which usually means ignition off. */
+    async open() {
+      for (const command of this.ecu.init) await this.elm.exchange(command);
+      return (await this.elm.exchange('ATFI', 8000)).some((line) => line.indexOf('OK') >= 0);
+    }
+
+    _live(parsed) {
+      return parsed.msgs.find((m) => m.p[0] === this.liveReply[0] && m.p[1] === this.liveReply[1]);
+    }
+
+    async live() {
+      let parsed = parseKline(await this.elm.exchange(this.liveCmd, 3000));
+      let message = this._live(parsed);
+      if (message) this.liveProven = true;
+      else if (!this.liveProven && this.liveCmd !== this.ecu.live_fallback && parsed.errs.indexOf('?') >= 0) {
+        // The adapter refused the trailing reply count, which only saves it a wait.
+        const plain = parseKline(await this.elm.exchange(this.ecu.live_fallback, 3000));
+        if (this._live(plain)) {
+          this.liveCmd = this.ecu.live_fallback;
+          parsed = plain;
+          message = this._live(plain);
+        }
+      }
+      if (!message) return { err: parsed.errs.join('; ') || 'no reply' };
+      const data = message.p.subarray(2);
+      if (data.length < this.ecu.live_len) return { err: 'short block', raw: hex(data) };  // cut while the engine fires
+      if (!message.ok) return { err: 'checksum', raw: hex(data) };
+      return { data };
+    }
+
+    async read(command, timeout) {
+      if (!READ_ONLY.test(command)) throw new Error('refused, not a read service: ' + command);
+      const service = parseInt(command.slice(0, 2), 16);
+      const parsed = parseKline(await this.elm.exchange(command, timeout || 5000));
+      const message = parsed.msgs.find((m) => m.p[0] === service + 0x40);
+      if (message) return message.ok ? { p: message.p } : { err: 'checksum ' + hex(message.p) };
+      const refusal = parsed.msgs.find((m) => m.p[0] === 0x7f && m.p[1] === service);
+      return { err: refusal ? 'negative ' + hex(refusal.p.subarray(2, 3)) : parsed.errs.join('; ') || 'no reply' };
+    }
+  }
+
+  // ---------------------------------------------------------------- recorder
+
+  /* Polls the live block for as long as it runs. A session starts at the first block the ECU answers and ends when
+   * the bus has been silent for cfg.splitMs, so one page left open records one file per trip.
+   *
+   * o.out: { open(header), line(sid, record), close(sid, why) }. o.reconnect resolves once the link is back.
+   */
+  class Recorder {
+    constructor(o) {
+      this.elm = o.elm;
+      this.profile = o.profile;
+      this.kwp = new Kwp(o.elm, o.profile.ecu);
+      this.out = o.out;
+      this.now = o.now || (() => Date.now());
+      this.wall = o.wall || (() => new Date());
+      this.sleep = o.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+      this.reconnect = o.reconnect || (() => Promise.reject(new Error('no reconnect')));
+      this.meta = o.meta || {};
+      this.onBlock = o.onBlock || null;
+      this.onState = o.onState || null;
+      this.cfg = Object.assign({ failLimit: 8, downWaitMs: 300, splitMs: 180000, quietRunMs: 20000,
+        quietKeyMs: 30000, errorWaitMs: 200 }, o.cfg || {});
+      this.stopped = false;
+      this.ses = null;
+      this.state = 'idle';
+      this.stats = { blocks: 0, fails: 0, sessions: 0 };
+    }
+
+    stop() {
+      this.stopped = true;
+    }
+
+    /* A human observation, tied to the block stream by time. False when no session is open. */
+    mark(name, text) {
+      if (!this.ses) return false;
+      this._line(text ? { k: 'm', t: this._t(), m: name, x: String(text).slice(0, 300) } : { k: 'm', t: this._t(), m: name });
+      return true;
+    }
+
+    note(kind, detail) {
+      this._event(kind, detail);
+    }
+
+    position(fix) {
+      if (this.ses) this._line(Object.assign({ k: 'g', t: this._t() }, fix));
+    }
+
+    _state(state) {
+      if (state === this.state) return;
+      this.state = state;
+      if (this.onState) this.onState(state);
+    }
+
+    _begin(at) {
+      const wall = this.wall();
+      const sid = stamp(wall) + '-' + Math.random().toString(36).slice(2, 5);
+      this.ses = { sid, t0: at };
+      this.stats.sessions++;
+      this.head = null;
+      this.flags = null;
+      this.calmAt = at;
+      this.lastRead = {};
+      this.pending = new Set();
+      this._fire('start');
+      this.out.open(Object.assign({ k: 'h', f: FORMAT, sid, t0: wall.toISOString(), tzo: -wall.getTimezoneOffset(),
+        profile: this.profile.id, rev: this.profile.rev, elm: this.elm.info.id, chip: this.elm.info.chip,
+        live: this.kwp.liveCmd }, this.meta));
+    }
+
+    _t() {
+      return Math.round(this.now() - this.ses.t0);
+    }
+
+    _line(record) {
+      if (this.ses) this.out.line(this.ses.sid, record);
+    }
+
+    _event(kind, detail) {
+      if (!this.ses) return;
+      const record = { k: 'e', t: this._t(), e: kind };
+      if (detail !== undefined && detail !== '') record.x = String(detail).slice(0, 300);
+      this._line(record);
+    }
+
+    _end(why) {
+      if (!this.ses) return;
+      this._event('end', why);
+      this.out.close(this.ses.sid, why);
+      this.ses = null;
+    }
+
+    _fire(trigger) {
+      for (const read of this.profile.reads) if ((read.on || []).indexOf(trigger) >= 0) this.pending.add(read.c);
+    }
+
+    /* Extra reads cost a block each, so they wait for a calm engine state and go one per cycle. */
+    async _reads(data) {
+      const now = this.now(), spec = this.profile.ecu.flags;
+      const bit = (f) => (data[f[0]] & f[1]) === f[2];
+      const flags = (bit(spec.ign) ? 1 : 0) | (bit(spec.turning) ? 2 : 0) | (bit(spec.running) ? 4 : 0);
+      if (this.flags !== null && flags !== this.flags) {
+        this.calmAt = now;
+        if ((this.flags & 1) && !(flags & 1)) this._fire('stop');
+      }
+      this.flags = flags;
+      const head = hex(data.subarray(0, 7));
+      if (this.head !== null && head !== this.head) this._fire('dtc');
+      this.head = head;
+      const calm = now - this.calmAt;
+      // After key off the ECU answers for a few seconds only, so nothing is put off there.
+      const cranking = (flags & 2) && !(flags & 4);
+      const quiet = !(flags & 1) || (!cranking && calm >= ((flags & 4) ? this.cfg.quietRunMs : this.cfg.quietKeyMs));
+      if (!quiet) return;
+      for (const read of this.profile.reads) {
+        const last = this.lastRead[read.c];
+        const spaced = last === undefined || now - last >= (read.min_s || 0) * 1000;
+        const periodic = read.every_s && last !== undefined && now - last >= read.every_s * 1000;
+        if (!((this.pending.has(read.c) && spaced) || periodic)) continue;
+        this.pending.delete(read.c);
+        this.lastRead[read.c] = now;
+        const answer = await this.kwp.read(read.c);
+        this._line(answer.p ? { k: 'x', t: this._t(), c: read.c, d: hex(answer.p) }
+          : { k: 'x', t: this._t(), c: read.c, err: answer.err });
+        return;
+      }
+    }
+
+    async run() {
+      let fails = 0, down = true, downAt = this.now(), opens = 0, settingUp = false, setupDrops = 0;
+      this._state('wait');
+      while (!this.stopped) {
+        try {
+          if (this.elm.needsSetup) {
+            this._state(this.ses ? 'rec' : 'setup');
+            settingUp = true;
+            await this.elm.setup();
+            settingUp = false;
+            setupDrops = 0;
+            await this.kwp.open();
+            this._event('elm_setup', this.elm.info.id);
+          }
+          const sent = this.now();
+          const answer = await this.kwp.live();
+          if (answer.data) {
+            const got = this.now();
+            if (!this.ses) this._begin(got);
+            if (down && fails) this._event('bus_up', fails);
+            down = false;
+            fails = 0;
+            opens = 0;
+            const volts = await this.elm.voltage();
+            const record = { k: 'b', t: Math.round(got - this.ses.t0), d: hex(answer.data), v: volts,
+              r: Math.round(got - sent) };
+            this._line(record);
+            this.stats.blocks++;
+            this._state('rec');
+            if (this.onBlock) this.onBlock(record, answer.data);
+            await this._reads(answer.data);
+            continue;
+          }
+          fails++;
+          this.stats.fails++;
+          if (answer.raw) this._event('short_block', answer.err + ' ' + answer.raw);
+          else if (!down && fails <= 2) this._event('bus_error', answer.err);
+          if (fails % this.cfg.failLimit) continue;
+          if (!down) {
+            down = true;
+            downAt = this.now();
+            this._event('bus_down', answer.err);
+          }
+          this._state('wait');
+          if (this.ses && this.now() - downAt >= this.cfg.splitMs) this._end('bus_down');
+          // A brown-out at cranking can wipe the adapter's settings without the reset banner reaching us.
+          if (++opens % 4 === 0) this.elm.needsSetup = true;
+          else await this.kwp.open();
+          await this.sleep(this.cfg.downWaitMs);
+        } catch (error) {
+          if (this.stopped) break;
+          if (error instanceof LinkLost) {
+            const lostAt = this.now();
+            // An adapter whose radio restarts on ATZ would drop the link at every setup; ATD only restores defaults.
+            if (settingUp && ++setupDrops >= 2) this.elm.resetCommand = 'ATD';
+            settingUp = false;
+            this._event('link_lost', error.message);
+            this._state('link');
+            try {
+              await this.reconnect();
+            } catch (failure) {
+              break;
+            }
+            this.elm.revive();
+            if (this.ses && this.now() - lostAt >= this.cfg.splitMs) this._end('link_lost');
+            else this._event('link_up', Math.round(this.now() - lostAt));
+          } else if (error instanceof ElmTimeout) {
+            fails++;
+            this._event('elm_timeout', error.message);
+            if (fails % this.cfg.failLimit === 0) this.elm.needsSetup = true;
+          } else {
+            this._event('recorder_error', String((error && error.stack) || error));
+            await this.sleep(this.cfg.errorWaitMs);
+          }
+        }
+      }
+      this._end('user');
+      this._state('idle');
+    }
+  }
+
+  // ---------------------------------------------------------------- adapter emulator
+
+  function klineFrame(payload, ecu) {
+    const head = payload.length > 63 ? [0x80, 0xf1, ecu, payload.length] : [0x80 | payload.length, 0xf1, ecu];
+    const frame = new Uint8Array(head.length + payload.length + 1);
+    frame.set(head);
+    frame.set(payload, head.length);
+    frame[frame.length - 1] = checksum(frame, frame.length - 1);
+    return frame;
+  }
+
+  /* Speaks the adapter's side of the text protocol as the vLinker MS does on this car (see the session-*.jsonl
+   * traces in araclar/vlinker/logs). car: { alive(), answer(requestHex) -> bytes | null | { cut: bytes },
+   * volts(), brownout() }.
+   */
+  class SimElm {
+    constructor(car, opt) {
+      this.car = car;
+      this.opt = Object.assign({ chunk: 20, ecu: 0x11, delay: 0 }, opt || {});
+      this.name = 'sim';
+      this.onData = null;
+      this.onLost = null;
+      this.dead = false;
+      this.rx = '';
+      this.sent = [];
+      this._reset();
+    }
+
+    _reset() {
+      this.echo = true;
+      this.spaces = true;
+      this.headers = false;
+      this.inited = false;
+    }
+
+    drop() {
+      this.dead = true;
+      if (this.onLost) this.onLost();
+    }
+
+    restore() {
+      this.dead = false;
+    }
+
+    async write(bytes) {
+      if (this.dead) throw new Error('GATT server is disconnected');
+      for (let i = 0; i < bytes.length; i++) {
+        if (bytes[i] !== 13) {
+          this.rx += String.fromCharCode(bytes[i]);
+          continue;
+        }
+        const command = this.rx;
+        this.rx = '';
+        const echo = this.echo ? command + '\r' : '', request = command.replace(/ /g, '').toUpperCase();
+        this._emit(echo + this._answer(request) + '\r\r>', /^[0-9A-F]+$/.test(request) ? this.opt.delay : 0);
+      }
+    }
+
+    _emit(text, delay) {
+      const bytes = ascii(text), size = this.opt.chunk;
+      const deliver = () => {
+        for (let i = 0; i < bytes.length && !this.dead; i += size) if (this.onData) this.onData(bytes.subarray(i, i + size));
+      };
+      if (delay) setTimeout(deliver, delay);
+      else Promise.resolve().then(deliver);
+    }
+
+    _show(frame) {
+      const body = this.headers ? frame : frame.subarray(frame[0] & 0x3f ? 3 : 4, frame.length - 1);
+      return Array.from(body, (b) => HEX[b >> 4].toUpperCase() + HEX[b & 15].toUpperCase()).join(this.spaces ? ' ' : '');
+    }
+
+    _answer(command) {
+      this.sent.push(command);
+      if (command === '') return '';
+      if (command === 'ATZ') {
+        this._reset();
+        return '\rELM327 v2.3';
+      }
+      if (command === 'ATD') {
+        this._reset();
+        return 'OK';
+      }
+      if (command === 'ATI') return 'ELM327 v2.3';
+      if (command === 'STI') return 'STN2120 v5.8.1';
+      if (command === 'ATRV') return this.car.volts().toFixed(1) + 'V';
+      if (command === 'ATFI') {
+        this.inited = this.car.alive();
+        return this.inited ? 'BUS INIT: OK' : 'BUS INIT: ERROR';
+      }
+      if (/^AT(E|L|S|H)[01]$/.test(command)) {
+        const on = command[3] === '1';
+        if (command[2] === 'E') this.echo = on;
+        if (command[2] === 'S') this.spaces = on;
+        if (command[2] === 'H') this.headers = on;
+        return 'OK';
+      }
+      if (/^(AT|ST)/.test(command)) return /^AT(SP|KW|SH|WM|AT|ST)/.test(command) ? 'OK' : '?';
+      if (!/^[0-9A-F]+$/.test(command)) return '?';
+      if (this.car.brownout && this.car.brownout()) {
+        this._reset();
+        return 'LV RESET';
+      }
+      if (!this.car.alive()) {
+        this.inited = false;
+        return 'BUS INIT: ERROR';
+      }
+      const prefix = this.inited ? '' : 'BUS INIT: OK\r';
+      this.inited = true;
+      const reply = this.car.answer(command.length % 2 ? command.slice(0, -1) : command);
+      if (!reply) return prefix + 'NO DATA';
+      if (reply.cut) return prefix + this._show(klineFrame(reply.cut, this.opt.ecu).subarray(0, 4)) + ' <DATA ERROR';
+      return prefix + this._show(klineFrame(reply, this.opt.ecu));
+    }
+  }
+
+  /* A car that plays a fixed list: a 74-byte block, null for a silent ECU, 'cut' for a truncated answer,
+   * 'reset' for an adapter brown-out. Each live request takes the next entry. */
+  class ScriptCar {
+    constructor(script, extra) {
+      this.script = script;
+      this.at = 0;
+      this.extra = Object.assign({ '1800FF00': [0x58, 0x00], '21A1': [0x61, 0xa1, 0x05, 0x1c, 0xb5] }, extra || {});
+      this.voltage = 12.4;
+    }
+
+    _peek() {
+      return this.at < this.script.length ? this.script[this.at] : null;
+    }
+
+    alive() {
+      if (this._peek() === null) {
+        this.at++;
+        return false;
+      }
+      return true;
+    }
+
+    brownout() {
+      if (this._peek() !== 'reset') return false;
+      this.at++;
+      return true;
+    }
+
+    volts() {
+      return this.voltage;
+    }
+
+    answer(request) {
+      if (request === '2101') {
+        const entry = this.script[this.at++];
+        if (entry === 'cut') return { cut: new Uint8Array([0x61, 0x01]) };
+        const out = new Uint8Array(entry.length + 2);
+        out.set([0x61, 0x01]);
+        out.set(entry, 2);
+        return out;
+      }
+      const known = this.extra[request];
+      return known ? Uint8Array.from(known) : Uint8Array.from([0x7f, parseInt(request.slice(0, 2), 16), 0x12]);
+    }
+  }
+
+  /* A car made up from one real block, for the page's demo mode and for end-to-end tests: key on, crank, cold
+   * idle, a full throttle pull without boost, overrun, warm idle, key off, silence, and round again. */
+  class DemoCar {
+    constructor(cp, now) {
+      this.cp = cp;
+      this.now = now || (() => Date.now());
+      this.t0 = this.now();
+      this.base = unhex(cp.profile.sample);
+      this.spec = cp.profile.ecu.flags;
+    }
+
+    _phase() {
+      const t = ((this.now() - this.t0) / 1000) % 90;
+      if (t < 5) return { t, st: 'key_on' };
+      if (t < 6) return { t, st: 'crank' };
+      if (t < 75) return { t, st: 'run' };
+      if (t < 80) return { t, st: 'afterrun' };
+      return { t, st: 'off' };
+    }
+
+    alive() {
+      return this._phase().st !== 'off';
+    }
+
+    volts() {
+      const st = this._phase().st;
+      return st === 'run' ? 14.3 : st === 'crank' ? 10.6 : 12.4;
+    }
+
+    _set(data, name, value) {
+      const field = this.cp.fields.find((f) => f.name === name);
+      let raw = Math.max(0, Math.round((value - field.bias) / field.scale));
+      for (let i = field.size - 1; i >= 0; i--) {
+        data[field.off + i] = raw & 0xff;
+        raw = Math.floor(raw / 256);
+      }
+    }
+
+    block() {
+      const { t, st } = this._phase(), data = this.base.slice();
+      const flags = { key_on: ['ign'], crank: ['ign', 'turning'], run: ['ign', 'turning', 'running'] }[st] || [];
+      for (const key of ['ign', 'turning', 'running']) {
+        const [at, mask, value] = this.spec[key];
+        data[at] = (data[at] & ~mask) | (flags.indexOf(key) >= 0 ? value : 0);
+      }
+      const v = { rpm: 0, iq: 0, pedal: 0, speed: 0, maf_raw: 0, boost: 95, coolant: t < 30 ? 12 + t * 0.4 : 60 + (t - 30) * 0.5, rail: 0, rail_t: -100,
+        batt: this.volts() + 0.1 };
+      if (st === 'crank') Object.assign(v, { rpm: 220, iq: 24, rail: 160, rail_t: 390 });
+      if (st === 'run') {
+        const pull = t >= 40 && t < 55, coast = t >= 55 && t < 62;
+        const rpm = pull ? 1500 + (t - 40) * 120 : coast ? 3300 - (t - 55) * 250 : 880;
+        Object.assign(v, { rpm, iq: pull ? 32 : coast ? 0 : 5, pedal: pull ? 255 : 0, speed: pull || coast ? rpm / 45 : 0,
+          maf_raw: pull || coast ? rpm * 2.2 : t < 30 ? 370 : 1000, boost: pull ? 96 : 95, rail: pull ? 900 : 300,
+          rail_t: pull ? 896 : 296 });
+      }
+      for (const name of Object.keys(v)) this._set(data, name, v[name]);
+      return data;
+    }
+
+    answer(request) {
+      if (request === '2101') {
+        const out = new Uint8Array(this.base.length + 2);
+        out.set([0x61, 0x01]);
+        out.set(this.block(), 2);
+        return out;
+      }
+      if (request === '1800FF00') return Uint8Array.from([0x58, 0x01, 0x01, 0x07, 0xe3]);
+      if (request === '21A1') return Uint8Array.from([0x61, 0xa1, 0x05, 0x1c, 0xb5]);
+      return Uint8Array.from([0x7f, parseInt(request.slice(0, 2), 16), 0x12]);
+    }
+  }
+
+  // ---------------------------------------------------------------- expressions
+
+  const HELP = { abs: Math.abs, min: Math.min, max: Math.max, round: Math.round, floor: Math.floor, sqrt: Math.sqrt,
+    pow: Math.pow, log: Math.log };
+  const WORDS = { true: 1, false: 1, null: 1, undefined: 1, NaN: 1, Infinity: 1, isFinite: 1 };
+
+  /* A JS expression over named values, compiled once. Names outside `known` are an error, so a typo in a rule
+   * fails at load and not as a silent NaN. */
+  function compileExpr(expr, known) {
+    const bare = String(expr).replace(/'[^']*'|"[^"]*"/g, '""');
+    const names = [], helpers = [];
+    for (const id of new Set(bare.match(/(?<![\w.$])[A-Za-z_]\w*/g) || [])) {
+      if (WORDS[id]) continue;
+      if (Object.prototype.hasOwnProperty.call(HELP, id)) helpers.push(id);
+      else if (known.has(id)) names.push(id);
+      else throw new Error('unknown name "' + id + '" in: ' + expr);
+    }
+    let fn;
+    try {
+      fn = new Function('s', 'H', (names.length ? 'const {' + names.join(',') + '}=s;' : '') +
+        (helpers.length ? 'const {' + helpers.join(',') + '}=H;' : '') + 'return (' + expr + ');');
+    } catch (error) {
+      throw new Error('syntax error in: ' + expr + ' (' + error.message + ')');
+    }
+    return (sample) => fn(sample, HELP);
+  }
+
+  function quantile(values, q) {
+    if (!values.length) return NaN;
+    const sorted = Float64Array.from(values).sort();
+    const at = (sorted.length - 1) * q, low = Math.floor(at);
+    return sorted[low] + (sorted[Math.min(low + 1, sorted.length - 1)] - sorted[low]) * (at - low);
+  }
+
+  function numbers(rows, fn) {
+    const out = [];
+    for (const row of rows) {
+      const value = fn(row);
+      if (typeof value === 'number' ? isFinite(value) : typeof value === 'boolean') out.push(+value);
+    }
+    return out;
+  }
+
+  function pairs(rows, fy, fx) {
+    const ys = [], xs = [];
+    for (const row of rows) {
+      const y = +fy(row), x = +fx(row);
+      if (isFinite(y) && isFinite(x)) {
+        ys.push(y);
+        xs.push(x);
+      }
+    }
+    return [ys, xs];
+  }
+
+  function moments(ys, xs) {
+    const n = ys.length;
+    if (n < 3) return null;
+    let sy = 0, sx = 0;
+    for (let i = 0; i < n; i++) {
+      sy += ys[i];
+      sx += xs[i];
+    }
+    const my = sy / n, mx = sx / n;
+    let sxy = 0, sxx = 0, syy = 0;
+    for (let i = 0; i < n; i++) {
+      sxy += (xs[i] - mx) * (ys[i] - my);
+      sxx += (xs[i] - mx) * (xs[i] - mx);
+      syy += (ys[i] - my) * (ys[i] - my);
+    }
+    return { sxy, sxx, syy };
+  }
+
+  const mean = (values) => (values.length ? values.reduce((a, b) => a + b, 0) / values.length : NaN);
+  const seconds = (rows) => rows.reduce((sum, row) => sum + row.dt, 0);
+
+  /* Aggregates over the blocks of one window. Non-finite values are skipped. */
+  const AGG = {
+    n: [0, (rows) => rows.length],
+    dur: [0, seconds],
+    mean: [1, (rows, f) => mean(numbers(rows, f))],
+    min: [1, (rows, f) => { const v = numbers(rows, f); return v.length ? Math.min.apply(null, v) : NaN; }],
+    max: [1, (rows, f) => { const v = numbers(rows, f); return v.length ? Math.max.apply(null, v) : NaN; }],
+    first: [1, (rows, f) => { const v = numbers(rows, f); return v.length ? v[0] : NaN; }],
+    last: [1, (rows, f) => { const v = numbers(rows, f); return v.length ? v[v.length - 1] : NaN; }],
+    p10: [1, (rows, f) => quantile(numbers(rows, f), 0.1)],
+    p50: [1, (rows, f) => quantile(numbers(rows, f), 0.5)],
+    p90: [1, (rows, f) => quantile(numbers(rows, f), 0.9)],
+    sd: [1, (rows, f) => { const v = numbers(rows, f), m = mean(v); return Math.sqrt(mean(v.map((x) => (x - m) * (x - m)))); }],
+    int: [1, (rows, f) => rows.reduce((sum, row) => { const v = +f(row); return isFinite(v) ? sum + v * row.dt : sum; }, 0)],
+    frac: [1, (rows, f) => { const all = seconds(rows); return all ? seconds(rows.filter((row) => f(row))) / all : NaN; }],
+    slope: [2, (rows, fy, fx) => { const m = moments.apply(null, pairs(rows, fy, fx)); return m && m.sxx ? m.sxy / m.sxx : NaN; }],
+    corr: [2, (rows, fy, fx) => { const m = moments.apply(null, pairs(rows, fy, fx)); return m && m.sxx && m.syy ? m.sxy / Math.sqrt(m.sxx * m.syy) : NaN; }],
+  };
+
+  function splitTop(text) {
+    const parts = [];
+    let depth = 0, start = 0;
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === '(') depth++;
+      else if (text[i] === ')') depth--;
+      else if (text[i] === ',' && depth === 0) {
+        parts.push(text.slice(start, i));
+        start = i + 1;
+      }
+    }
+    parts.push(text.slice(start));
+    return parts.map((part) => part.trim()).filter(Boolean);
+  }
+
+  /* "p50(boost_rel)", "slope(air_rev, rpm)", "dur()": an aggregate name around sample expressions. */
+  function compileMeasure(spec, known) {
+    const match = /^(\w+)\(([\s\S]*)\)$/.exec(String(spec).trim());
+    if (!match || !AGG[match[1]]) throw new Error('bad measure "' + spec + '", aggregates: ' + Object.keys(AGG).join(' '));
+    const [arity, fn] = AGG[match[1]];
+    const args = splitTop(match[2]).map((arg) => compileExpr(arg, known));
+    if (args.length !== arity) throw new Error('measure "' + spec + '" takes ' + arity + ' argument(s)');
+    return (rows) => fn(rows, args[0], args[1]);
+  }
+
+  // ---------------------------------------------------------------- bytes to samples
+
+  function compileProfile(profile) {
+    const fields = profile.fields.map((f) => ({ name: f[0], off: f[1], size: f[2], scale: f[3], bias: f[4], unit: f[5],
+      conf: f[6], note: f[7] || '', signed: !!f[8] }));
+    const bits = profile.bits.map((b) => ({ name: b[0], off: b[1], mask: b[2], conf: b[3] }));
+    const known = new Set(['t', 'adapter_v']);
+    for (const field of fields) known.add(field.name);
+    for (const bit of bits) known.add(bit.name);
+    const state = {};
+    for (const key of ['ign', 'turning', 'running']) state[key] = compileExpr(profile.state[key], known);
+    for (const key of ['ign', 'turning', 'running', 'since_start', 'since_key', 'run_n']) known.add(key);
+    const derived = profile.derived.map((d) => {
+      const entry = { name: d[0], fn: compileExpr(d[1], known), expr: d[1], unit: d[2] || '', note: d[3] || '' };
+      known.add(d[0]);
+      return entry;
+    });
+    const mode = profile.mode.map((m) => [m[0], compileExpr(m[1], known)]);
+    known.add('st');
+    known.add('mode');
+    const timers = (profile.timers || []).map((t) => ({ name: t[0], fn: compileExpr(t[1], known), note: t[2] || '' }));
+    // Bytes whose meaning is settled. Everything else is watched for change by the byte discovery.
+    const solid = new Uint8Array(profile.ecu.live_len);
+    for (const field of fields) if (field.conf !== 'raw') solid.fill(1, field.off, field.off + field.size);
+    for (const span of profile.known_bytes || []) solid.fill(1, span[0], span[1] + 1);
+    const label = {};
+    for (const field of fields) if (field.conf === 'raw') label[field.off] = field.name;
+
+    function decode(data) {
+      const sample = {};
+      for (const field of fields) {
+        let raw = 0;
+        for (let i = 0; i < field.size; i++) raw = raw * 256 + data[field.off + i];
+        if (field.signed && raw >= Math.pow(2, 8 * field.size - 1)) raw -= Math.pow(2, 8 * field.size);
+        sample[field.name] = Math.round((raw * field.scale + field.bias) * 1e4) / 1e4;
+      }
+      for (const bit of bits) sample[bit.name] = data[bit.off] & bit.mask ? 1 : 0;
+      return sample;
+    }
+
+    return { profile, fields, bits, state, derived, mode, timers, known, solid, label, decode };
+  }
+
+  /* Adds engine state to each block: st is run, crank, key_on or afterrun; mode refines run. */
+  class Tracker {
+    constructor(cp) {
+      this.cp = cp;
+      this.prev = null;
+      this.runAt = NaN;
+      this.keyAt = NaN;
+      this.runs = 0;
+    }
+
+    push(t, data, volts) {
+      const cp = this.cp, sample = cp.decode(data), prev = this.prev;
+      sample.t = t;
+      sample.adapter_v = typeof volts === 'number' ? volts : NaN;
+      sample.ign = cp.state.ign(sample) ? 1 : 0;
+      sample.turning = cp.state.turning(sample) ? 1 : 0;
+      sample.running = cp.state.running(sample) ? 1 : 0;
+      sample.st = sample.running ? 'run' : sample.turning ? 'crank' : sample.ign ? 'key_on' : 'afterrun';
+      sample.joined = !prev || t - prev.t > JOIN_S;
+      if (sample.st === 'run' && (sample.joined || prev.st !== 'run')) {
+        this.runAt = t;
+        this.runs++;
+      }
+      if (sample.ign && (sample.joined || !prev.ign)) this.keyAt = t;
+      sample.since_start = sample.st === 'run' ? t - this.runAt : NaN;
+      sample.since_key = sample.ign ? t - this.keyAt : NaN;
+      sample.run_n = this.runs;
+      for (const d of cp.derived) sample[d.name] = d.fn(sample);
+      sample.mode = sample.st;
+      if (sample.st === 'run') {
+        for (const [name, fn] of cp.mode) {
+          if (fn(sample)) {
+            sample.mode = name;
+            break;
+          }
+        }
+      }
+      this.prev = sample;
+      return sample;
+    }
+  }
+
+  // ---------------------------------------------------------------- fault codes
+
+  const STORAGE = ['none', 'stored', 'intermittent', 'present'];
+
+  function dtcCode(high, low) {
+    return 'PCBU'[high >> 6] + ((high >> 4) & 3) + (HEX[high & 15] + HEX[low >> 4] + HEX[low & 15]).toUpperCase();
+  }
+
+  /* Service 58: count, then high byte, low byte and status for each code. Status per Fiat 07223: low nibble is the
+   * symptom, bit 4 test not complete this cycle, bits 6-5 storage state, bit 7 warning lamp. */
+  function dtcList(payload) {
+    const codes = [];
+    for (let i = 2; i + 2 < payload.length; i += 3) {
+      const status = payload[i + 2];
+      codes.push({ code: dtcCode(payload[i], payload[i + 1]), st: hex([status]), state: STORAGE[(status >> 5) & 3],
+        lamp: status >> 7, open: (status >> 4) & 1, sym: status & 15 });
+    }
+    return codes;
+  }
+
+  /* Bit 4 (test not complete this cycle) flips on every start, so it does not count as a change. */
+  function dtcDiff(before, after) {
+    const old = new Map(before.map((c) => [c.code, c])), cur = new Map(after.map((c) => [c.code, c]));
+    const diff = { add: [], del: [], chg: [] };
+    for (const c of after) {
+      const was = old.get(c.code);
+      if (!was) diff.add.push(c.code + '/' + c.st + '/' + c.state);
+      else if ((parseInt(was.st, 16) & 0xef) !== (parseInt(c.st, 16) & 0xef)) {
+        diff.chg.push(c.code + ' ' + was.st + '/' + was.state + '>' + c.st + '/' + c.state);
+      }
+    }
+    for (const c of before) if (!cur.has(c.code)) diff.del.push(c.code);
+    return diff.add.length || diff.del.length || diff.chg.length ? diff : null;
+  }
+
+  // ---------------------------------------------------------------- the case: rules, wants, hypotheses
+
+  const EVENT_NAMES = ['e_t', 'e_run_s', 'e_end', 'e_crank_s', 'e_ss', 'e_x'];
+
+  function compileCase(def, cp) {
+    const ids = new Set(def.hypotheses.map((h) => h.id));
+    const effects = (fx, where) => {
+      for (const id of Object.keys(fx || {})) if (!ids.has(id)) throw new Error('unknown hypothesis "' + id + '" in ' + where);
+      return fx || {};
+    };
+    const eventKnown = new Set(EVENT_NAMES.concat((cp.profile.ctx || []).map((name) => 'e_' + name)));
+    const rules = def.rules.map((rule) => {
+      try {
+        const names = Object.keys(rule.m || {});
+        const outKnown = new Set(names);
+        if (rule.on) for (const name of eventKnown) outKnown.add(name);
+        return {
+          id: rule.id, on: rule.on || null, pool: !!rule.pool, min_s: rule.min_s || 0, cap: rule.cap || 4,
+          pre: rule.pre || 0, post: rule.post || 0,
+          gate: rule.gate ? compileExpr(rule.gate, cp.known) : null,
+          m: names.map((name) => [name, compileMeasure(rule.m[name], cp.known)]),
+          out: rule.out.map((o) => [o[0], compileExpr(o[1], outKnown), effects(o[2], 'rule ' + rule.id)]),
+        };
+      } catch (error) {
+        throw new Error('rule ' + rule.id + ': ' + error.message);
+      }
+    });
+    const wants = (def.wants || []).map((want) => {
+      try {
+        return Object.assign({}, want, { gate: compileExpr(want.gate, cp.known),
+          show: want.show ? compileExpr(want.show, cp.known) : null });
+      } catch (error) {
+        throw new Error('want ' + want.id + ': ' + error.message);
+      }
+    });
+    for (const clue of def.manual || []) effects(clue.fx, 'manual clue ' + clue.d);
+    for (const code of Object.keys(def.dtc_fx || {})) effects(def.dtc_fx[code], 'dtc_fx ' + code);
+    return { def, rules, wants };
+  }
+
+  // ---------------------------------------------------------------- one session to a digest
+
+  function parseSession(text) {
+    const records = [];
+    let bad = 0;
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        records.push(JSON.parse(line));
+      } catch (error) {
+        bad++;
+      }
+    }
+    return { records, bad };
+  }
+
+  /* Blocks of one session as tracked samples; each keeps its raw bytes in .d and its duration in .dt. */
+  function samplesOf(records, cp) {
+    const tracker = new Tracker(cp), samples = [];
+    for (const record of records) {
+      if (record.k !== 'b') continue;
+      const data = unhex(record.d);
+      if (data.length < cp.profile.ecu.live_len) continue;
+      const sample = tracker.push(record.t / 1000, data, record.v);
+      sample.d = data;
+      samples.push(sample);
+    }
+    const steps = [];
+    for (let i = 1; i < samples.length; i++) steps.push(samples[i].t - samples[i - 1].t);
+    const typical = steps.length ? quantile(steps, 0.5) : 0.6;
+    for (let i = 0; i < samples.length; i++) {
+      const step = i + 1 < samples.length ? samples[i + 1].t - samples[i].t : typical;
+      samples[i].dt = step <= WIN_GAP_S ? step : typical;
+    }
+    return samples;
+  }
+
+  function windowsOf(samples, gate) {
+    const found = [];
+    let current = null;
+    for (const sample of samples) {
+      const pass = !!gate(sample);
+      if (pass && current && sample.t - current[current.length - 1].t <= WIN_GAP_S) current.push(sample);
+      else {
+        if (current) found.push(current);
+        current = pass ? [sample] : null;
+      }
+    }
+    if (current) found.push(current);
+    return found;
+  }
+
+  function engineEvents(samples, ctxNames) {
+    const events = [];
+    const ctx = (sample, into) => {
+      for (const name of ctxNames) into[name] = r2(sample[name]);
+      return into;
+    };
+    let crankAt = null, run = null;
+    const closeRun = (last, how) => {
+      if (!run) return;
+      run.run_s = r2(last.t + last.dt - run.t);
+      run.end = how;
+      run = null;
+    };
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i], p = i ? samples[i - 1] : null;
+      if (s.joined) {
+        if (p) closeRun(p, 'gap');
+        crankAt = s.st === 'crank' ? s.t : null;
+        const event = ctx(s, { t: s.t, e: 'join', st: s.st });
+        events.push(event);
+        if (s.st === 'run') run = event;
+        continue;
+      }
+      if (s.st === p.st) continue;
+      if (p.st === 'run') {
+        const keyOff = !s.ign || !p.ign;
+        closeRun(p, keyOff ? 'key_off' : 'stall');
+        events.push(ctx(p, { t: s.t, e: keyOff ? 'key_off' : 'stall', ss: r2(p.since_start) }));
+        crankAt = null;  // what turns now is the engine running down
+      } else if (p.st === 'crank' && crankAt !== null && s.st !== 'run') {
+        events.push(ctx(p, { t: s.t, e: 'crank_fail', crank_s: r2(s.t - crankAt) }));
+        crankAt = null;
+      }
+      if (s.st === 'crank' && p.st !== 'run') crankAt = s.t;
+      if (s.st === 'key_on' && p.st === 'afterrun') events.push(ctx(s, { t: s.t, e: 'ign_on' }));
+      if (s.st === 'run') {
+        run = ctx(s, { t: s.t, e: 'start', crank_s: crankAt === null ? null : r2(s.t - crankAt) });
+        events.push(run);
+        crankAt = null;
+      }
+    }
+    if (samples.length) closeRun(samples[samples.length - 1], 'eof');
+    return events;
+  }
+
+  function pearson(ys, xs) {
+    const keptY = [], keptX = [];
+    for (let i = 0; i < ys.length; i++) {
+      if (isFinite(ys[i]) && isFinite(xs[i])) {
+        keptY.push(ys[i]);
+        keptX.push(xs[i]);
+      }
+    }
+    const m = moments(keptY, keptX);
+    return m && m.sxx && m.syy ? m.sxy / Math.sqrt(m.sxx * m.syy) : NaN;
+  }
+
+  function analyze(records, cp, cc) {
+    const profile = cp.profile, head = records.length && records[0].k === 'h' ? records[0] : {};
+    const S = samplesOf(records, cp);
+    const count = { b: 0, e: 0, m: 0, x: 0, g: 0 };
+    for (const record of records) if (record.k in count) count[record.k]++;
+    const digest = { f: 'kwplog-digest/1', sid: head.sid || null, t0: head.t0 || null, tzo: head.tzo || 0,
+      src: head.src || 'phone', n: count };
+    if (!S.length) return Object.assign(digest, { dur_s: 0, empty: true });
+    const first = S[0], last = S[S.length - 1];
+    digest.dur_s = r2(last.t - first.t);
+    digest.hz = r2(S.length / Math.max(seconds(S), 1));
+
+    // ---- events
+    const events = engineEvents(S, profile.ctx || []);
+    const dtcs = [];
+    let counter = null;
+    for (const record of records) {
+      if (record.k === 'm') events.push({ t: record.t / 1000, e: 'm:' + record.m, x: record.x });
+      if (record.k !== 'x' || !record.d) continue;
+      const payload = unhex(record.d);
+      if (payload[0] === 0x58) dtcs.push({ t: record.t / 1000, codes: dtcList(payload) });
+      if (payload[0] === 0x61 && payload[1] === 0xa1 && payload.length >= 5) {
+        const minutes = payload[2] * 65536 + payload[3] * 256 + payload[4];
+        counter = counter ? [counter[0], minutes] : [minutes, minutes];
+      }
+    }
+    for (let i = 1; i < dtcs.length; i++) {
+      const diff = dtcDiff(dtcs[i - 1].codes, dtcs[i].codes);
+      if (diff) events.push(Object.assign({ t: dtcs[i].t, e: 'dtc_change' }, diff));
+    }
+    events.sort((a, b) => a.t - b.t);
+    digest.ev = events.map((event) => Object.assign({}, event, { t: r2(event.t) }));
+
+    // ---- recorder log: what interrupted sampling
+    const log = {}, logList = [];
+    for (const record of records) {
+      if (record.k !== 'e') continue;
+      log[record.e] = (log[record.e] || 0) + 1;
+      if (record.e !== 'bus_error' && logList.length < 12) logList.push([r2(record.t / 1000), record.e, record.x || '']);
+    }
+    digest.log = { n: log, first: logList };
+    digest.gaps = [];
+    for (let i = 1; i < S.length; i++) {
+      if (S[i].t - S[i - 1].t > WIN_GAP_S && digest.gaps.length < 20) digest.gaps.push([r2(S[i - 1].t), r2(S[i].t)]);
+    }
+
+    // ---- state timeline
+    const seg = [];
+    for (const s of S) {
+      const open = seg[seg.length - 1];
+      if (open && !s.joined && open[0] === s.st) open[2] = r2(s.t + s.dt);
+      else seg.push([s.st, r2(s.t), r2(s.t + s.dt)]);
+    }
+    digest.seg = seg.length > 60 ? seg.slice(0, 40).concat([['...', seg.length - 60, 0]], seg.slice(-20)) : seg;
+
+    // ---- environment and trip
+    digest.env = {};
+    for (const name of profile.env || []) {
+      const values = numbers(S, (s) => s[name]);
+      if (values.length) digest.env[name] = [values[0], Math.min.apply(null, values), Math.max.apply(null, values), values[values.length - 1]].map(r2);
+    }
+    const running = S.filter((s) => s.st === 'run');
+    const sumOver = (rows, fn) => rows.reduce((sum, row) => { const v = fn(row); return isFinite(v) ? sum + v * row.dt : sum; }, 0);
+    const km = sumOver(running, (s) => s.speed) / 3600, litres = sumOver(running, (s) => s.fuel_lph) / 3600;
+    digest.trip = { run_s: r2(seconds(running)), idle_s: r2(seconds(running.filter((s) => s.mode === 'idle'))),
+      km: r2(km), l: r2(litres), l100: km > 0.5 ? r2(litres / km * 100) : null };
+    if (counter) digest.run_counter_min = counter;
+    if (dtcs.length) {
+      const show = (list) => list.map((c) => c.code + '/' + c.st + '/' + c.state + (c.lamp ? '/lamp' : ''));
+      digest.dtc = { n: dtcs[dtcs.length - 1].codes.length, first: show(dtcs[0].codes), last: show(dtcs[dtcs.length - 1].codes),
+        reads: dtcs.length };
+    }
+
+    // ---- operating points: medians per mode, coolant band and rpm band
+    const edges = profile.bins.coolant, cols = profile.bins.cols, cells = new Map();
+    const band = (c) => {
+      for (let i = 0; i < edges.length; i++) if (c < edges[i]) return (i ? edges[i - 1] + '-' : '<') + edges[i];
+      return '>=' + edges[edges.length - 1];
+    };
+    for (const s of running) {
+      const key = s.mode + '|' + band(s.coolant) + '|' + (s.mode === 'idle' ? 0 : Math.floor(s.rpm / 500) * 500);
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key).push(s);
+    }
+    const rows = [];
+    for (const [key, group] of cells) {
+      const time = seconds(group);
+      if (time < 3) continue;
+      rows.push(key.split('|').map((part, i) => (i === 2 ? +part : part)).concat([group.length, r2(time)],
+        cols.map((name) => r2(quantile(numbers(group, (s) => s[name]), 0.5)))));
+    }
+    rows.sort((a, b) => (a[0] + a[1] < b[0] + b[1] ? -1 : a[0] + a[1] > b[0] + b[1] ? 1 : a[2] - b[2]));
+    digest.bins = { cols: ['mode', 'coolant', 'rpm_from', 'n', 's'].concat(cols), rows };
+
+    // ---- rules to clues
+    const clues = [];
+    const judge = (rule, rowsIn, extra, span) => {
+      const measured = {};
+      for (const [name, fn] of rule.m) measured[name] = r2(fn(rowsIn));
+      const scope = Object.assign({}, measured, extra);
+      for (const [label, when, fx] of rule.out) {
+        if (!when(scope)) continue;
+        clues.push({ r: rule.id, o: label, t: span, s: r2(seconds(rowsIn)), m: measured, fx });
+        return true;
+      }
+      return false;
+    };
+    for (const rule of cc ? cc.rules : []) {
+      if (rule.on) {
+        for (const event of events) {
+          if (event.e !== rule.on) continue;
+          let near = S.filter((s) => s.t >= event.t - rule.pre && s.t <= event.t + rule.post);
+          if (rule.gate) near = near.filter((s) => rule.gate(s));
+          if (!near.length) continue;
+          const extra = {};
+          for (const key of Object.keys(event)) extra['e_' + key] = event[key];
+          judge(rule, near, extra, [r2(event.t - rule.pre), r2(event.t + rule.post)]);
+        }
+      } else if (rule.pool) {
+        const pass = S.filter((s) => rule.gate(s));
+        if (pass.length && seconds(pass) >= rule.min_s) judge(rule, pass, {}, [r2(pass[0].t), r2(pass[pass.length - 1].t)]);
+      } else {
+        const wins = windowsOf(S, rule.gate).filter((w) => seconds(w) >= rule.min_s).sort((a, b) => seconds(b) - seconds(a));
+        let made = 0;
+        for (const win of wins.slice(0, rule.cap)) if (judge(rule, win, {}, [r2(win[0].t), r2(win[win.length - 1].t)])) made++;
+        if (wins.length > rule.cap && made) clues[clues.length - 1].more = wins.length - rule.cap;
+      }
+    }
+    // Fault codes that are present now or newly stored speak for the hypotheses listed under dtc_fx.
+    const dtcFx = (cc && cc.def.dtc_fx) || {};
+    if (dtcs.length) {
+      for (const c of dtcs[dtcs.length - 1].codes) {
+        if (dtcFx[c.code] && c.state === 'present') clues.push({ r: 'dtc', o: c.code + '_present', t: [r2(dtcs[dtcs.length - 1].t), r2(dtcs[dtcs.length - 1].t)], s: 0, m: { st: c.st, sym: c.sym }, fx: dtcFx[c.code] });
+      }
+    }
+    // What the case file says about this session: a note, and rules whose verdict a test condition makes void.
+    const remark = cc && cc.def.sessions && cc.def.sessions[digest.sid];
+    if (remark) {
+      digest.note = remark.txt;
+      for (const [rule, from, to] of remark.mute || []) {
+        for (const clue of clues) {
+          if (clue.r !== rule || clue.t[0] < (from || 0) || clue.t[0] > (to === undefined ? Infinity : to)) continue;
+          clue.fx = {};
+          clue.muted = 1;
+        }
+      }
+    }
+    clues.sort((a, b) => a.t[0] - b.t[0]);
+    clues.forEach((clue, i) => { clue.id = (digest.sid || '?') + '#' + i; });
+    digest.clues = clues;
+
+    // ---- flag episodes: how long each candidate bit stayed on, and under what conditions it came on
+    digest.timers = {};
+    for (const timer of cp.timers) {
+      const episodes = windowsOf(S, timer.fn).slice(0, 10).map((w) => [r2(w[0].t), r2(seconds(w)), w[0].st,
+        r2(w[0][profile.timer_ctx]), w[0] === first ? 'on_at_join' : w[w.length - 1] === last ? 'on_at_eof' : 'whole']);
+      if (episodes.length) digest.timers[timer.name] = episodes;
+    }
+
+    // ---- byte discovery: unsolved bytes that moved, and what they moved with
+    digest.bytes = [];
+    for (let b = 0; b < profile.ecu.live_len; b++) {
+      if (cp.solid[b]) continue;
+      let low = 255, high = 0;
+      const seen = new Set(), moves = [];
+      for (let i = 0; i < S.length; i++) {
+        const value = S[i].d[b];
+        if (value < low) low = value;
+        if (value > high) high = value;
+        if (seen.size < 64) seen.add(value);
+        if (i && !S[i].joined && value !== S[i - 1].d[b] && moves.length < 4) moves.push([r2(S[i].t), S[i - 1].d[b], value]);
+      }
+      if (seen.size < 2) continue;
+      const column = S.map((s) => s.d[b]), corr = {};
+      for (const name of profile.corr || []) {
+        const c = pearson(column, S.map((s) => s[name]));
+        if (isFinite(c) && Math.abs(c) >= 0.4) corr[name] = r2(c);
+      }
+      digest.bytes.push({ b, f: cp.label[b] || null, lo: low, hi: high, nd: seen.size >= 64 ? '64+' : seen.size, corr, tr: moves });
+    }
+
+    // ---- wants: seconds of wanted operating points this session delivered
+    digest.wants = {};
+    for (const want of cc ? cc.wants : []) {
+      const got = seconds(S.filter((s) => want.gate(s)));
+      if (got > 0) digest.wants[want.id] = r2(got);
+    }
+    return digest;
+  }
+
+  // ---------------------------------------------------------------- all sessions to the case view
+
+  function localTime(digest) {
+    if (!digest.t0) return null;
+    return new Date(Date.parse(digest.t0) + (digest.tzo || 0) * 60000).toISOString().slice(0, 16);
+  }
+
+  function caseView(digests, cc) {
+    const def = cc.def, list = digests.filter((d) => !d.empty).sort((a, b) => (a.t0 < b.t0 ? -1 : 1));
+    const view = { f: 'kwplog-case/1', car: def.car, problems: def.problems, interventions: def.interventions || [] };
+
+    // Evidence per hypothesis: every distinct rule outcome once, with how often and how recently it was seen.
+    const book = new Map(def.hypotheses.map((h) => [h.id, new Map()]));
+    for (const digest of list) {
+      for (const clue of digest.clues || []) {
+        for (const id of Object.keys(clue.fx)) {
+          const page = book.get(id), key = clue.r + ':' + clue.o;
+          if (!page.has(key)) page.set(key, { w: clue.fx[id], n: 0, ses: new Set(), ex: clue.id });
+          const entry = page.get(key);
+          entry.n++;
+          entry.ses.add(digest.sid);
+          entry.last = localTime(digest);
+          entry.ex = clue.id;
+        }
+      }
+    }
+    view.hyp = def.hypotheses.map((h) => {
+      const auto = Array.from(book.get(h.id), ([key, e]) => [key, e.w, e.n, e.ses.size, e.last, e.ex]);
+      const manual = (def.manual || []).filter((c) => c.fx && c.fx[h.id]).map((c) => [c.id, c.fx[h.id]]);
+      const weights = auto.map((a) => a[1]).concat(manual.map((m) => m[1]));
+      return { id: h.id, p: h.p, s: h.s, txt: h.txt, why: h.why || '',
+        sup: weights.filter((w) => w > 0).reduce((a, b) => a + b, 0), con: weights.filter((w) => w < 0).reduce((a, b) => a + b, 0),
+        auto, manual };
+    });
+    view.hyp_cols = { auto: ['rule:outcome', 'weight', 'clues', 'sessions', 'last_seen', 'example'], manual: ['manual id', 'weight'],
+      sup: 'sum of positive weights, each distinct outcome once', con: 'sum of negative weights' };
+    view.manual = (def.manual || []).map((c) => [c.id, c.d, c.txt]);
+
+    view.sessions = { cols: ['sid', 'local', 'src', 'dur_s', 'run_s', 'km', 'blocks', 'hz', 'coolant_first', 'events', 'clues', 'note'],
+      rows: list.map((d) => {
+        const tally = {};
+        for (const event of d.ev) if (/^(start|stall|crank_fail|dtc_change|m:)/.test(event.e)) tally[event.e] = (tally[event.e] || 0) + 1;
+        return [d.sid, localTime(d), d.src, d.dur_s, d.trip.run_s, d.trip.km, d.n.b, d.hz, d.env.coolant ? d.env.coolant[0] : null,
+          Object.keys(tally).map((k) => k + (tally[k] > 1 ? 'x' + tally[k] : '')).join(' '),
+          (d.clues || []).map((c) => c.r + ':' + c.o + (c.muted ? '(muted)' : '')).filter((v, i, all) => all.indexOf(v) === i).join(' '),
+          d.note || ''];
+      }) };
+
+    // Every engine start with how it ended: the table the cold stall question is read from.
+    const ctx = cc.def.start_cols || [];
+    view.starts = { cols: ['sid', 'local', 't', 'crank_s', 'end', 'run_s'].concat(ctx), rows: [] };
+    for (const d of list) {
+      for (const event of d.ev) {
+        if (event.e === 'start') view.starts.rows.push([d.sid, localTime(d), event.t, event.crank_s, event.end, event.run_s].concat(ctx.map((name) => event[name])));
+      }
+    }
+
+    // Fault code history across sessions.
+    view.dtc = { last: null, changes: [] };
+    let before = null;
+    for (const d of list) {
+      if (!d.dtc) continue;
+      const parse = (items) => items.map((item) => { const [code, st, state] = item.split('/'); return { code, st, state }; });
+      if (before) {
+        const diff = dtcDiff(before, parse(d.dtc.first));
+        if (diff) view.dtc.changes.push(Object.assign({ at: localTime(d), sid: d.sid, between: 'sessions' }, diff));
+      }
+      for (const event of d.ev) if (event.e === 'dtc_change') view.dtc.changes.push({ at: localTime(d), sid: d.sid, t: event.t, add: event.add, del: event.del, chg: event.chg });
+      before = parse(d.dtc.last);
+      view.dtc.last = { at: localTime(d), n: d.dtc.n, codes: d.dtc.last };
+    }
+
+    view.wants = cc.wants.map((want) => {
+      const got = list.filter((d) => !want.since || localTime(d) >= want.since).reduce((sum, d) => sum + ((d.wants || {})[want.id] || 0), 0);
+      return { id: want.id, say: want.say, need_s: want.need_s, got_s: r2(got), done: got >= want.need_s, for: want.for || [], since: want.since || null };
+    });
+
+    // Unsolved bytes: in how many sessions each one moved, and its strongest companions where it did.
+    const bytes = new Map();
+    for (const d of list) {
+      for (const entry of d.bytes || []) {
+        if (!bytes.has(entry.b)) bytes.set(entry.b, { b: entry.b, f: entry.f, ses: 0, first: d.sid, lo: 255, hi: 0, corr: {} });
+        const total = bytes.get(entry.b);
+        total.ses++;
+        total.lo = Math.min(total.lo, entry.lo);
+        total.hi = Math.max(total.hi, entry.hi);
+        for (const name of Object.keys(entry.corr)) if (Math.abs(entry.corr[name]) > Math.abs(total.corr[name] || 0)) total.corr[name] = entry.corr[name];
+      }
+    }
+    view.bytes = { about: 'unsolved bytes that changed; ses = sessions in which they did, corr = strongest correlation seen in any one session',
+      of_sessions: list.length, moved: Array.from(bytes.values()).sort((a, b) => a.b - b.b) };
+    view.open = def.open || [];
+    return view;
+  }
+
+  return { FORMAT, hex, unhex, ascii, r2, stamp, parseKline, klineMessage, klineFrame, Elm, ElmTimeout, LinkLost, Kwp, Recorder,
+    SimElm, ScriptCar, DemoCar, compileExpr, compileMeasure, compileProfile, Tracker, dtcList, dtcDiff, compileCase, parseSession,
+    samplesOf, windowsOf, analyze, caseView, quantile, AGG };
+});
+</script>
+<script>
+const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","rev":1,"about":"Opel Corsa C 1.3 CDTI, Marelli MJD 6JO at K-line address 0x11. Refuses generic OBD; KWP2000 fast init, live block is service 21 01 (74 bytes). Field map carried over from araclar/vlinker/opel.py and its README. conf: opcom = matches an OP-COM readout of the same ECU hardware, tested = confirmed on this car, inferred = fits the data without an independent reference, raw = meaning unknown.","ecu":{"target":"11","init":["ATSP5","ATKW0","ATSH8111F1","ATWM8111F13E"],"live":"21011","live_fallback":"2101","live_len":74,"flags":{"ign":[20,3,3],"turning":[20,8,8],"running":[20,16,16]}},"sample":"0b1120a81620a1c03800420000a2ff00a90f00003f0200011000000104008b0d400d404044008000207a72472a6104105f63000031180000001c148f8f430301c3650a0009c42c000080","reads":[{"c":"1800FF00","on":["start","dtc","stop"],"every_s":300,"min_s":20,"about":"all DTCs with status bytes"},{"c":"21A1","on":["start","stop"],"about":"engine run counter, minutes, 3 bytes"},{"c":"1A80","on":["start"],"about":"ECU identity"}],"fields":[["dtc_n",0,1,1,0,"n","tested","stored DTC count; bytes 1-6 repeat the first two DTCs with status. Equal to the 18 00 FF 00 count on 2026-11-04, 11-05 and 11-06 (10, 11, 12)"],["rpm",31,2,0.25,0,"rpm","opcom"],["idle_target",36,1,12.5,0,"rpm","inferred"],["speed",37,1,1,0,"km/h","inferred","rpm/speed gives five gear traces: 130, 67, 45, 32, 26"],["b38",38,1,1,0,"raw","raw","128 at rest, 113-172 while driving on 2026-11-06, follows injection quantity (r 0.6): a signed controller output around 128, not the oil life the vlinker README guessed"],["rail",66,2,0.1,0,"bar","tested"],["rail_t",68,2,0.1,0,"bar","tested","signed; -100 while the engine is stopped",true],["rail_valve",70,1,0.39216,0,"%","inferred"],["iq",62,1,1,0,"mm3","opcom","injection quantity per stroke"],["soi",63,1,1,0,"deg","inferred","start of injection"],["batt",30,1,0.1,0,"V","tested","ECU supply; reads 0.1-0.2 V above the adapter"],["coolant",41,1,1,-40,"C","opcom"],["coolant_v",40,1,0.02,0,"V","opcom"],["iat",43,1,1,-40,"C","opcom"],["iat_v",42,1,0.02,0,"V","opcom"],["ambient",44,1,1,-40,"C","inferred"],["fuel_temp",61,1,1,-40,"C","inferred"],["maf_v",45,1,0.02,0,"V","opcom","1.00 V stopped, 1.9 V warm idle"],["maf_raw",46,2,1,0,"raw","inferred","computed air mass, unit unsolved; about 1000 at warm idle"],["boost",48,1,1,0,"kPa","opcom","manifold absolute pressure"],["baro",49,1,1,0,"kPa","opcom"],["ped1_v",52,1,0.02,0,"V","opcom"],["ped2_v",53,1,0.02,0,"V","opcom"],["pedal",55,1,1,0,"0-255","tested","0 released, about 136 half, 255 floor"],["s16",16,1,1,0,"raw","raw","bit 2 times out after start; glow candidate"],["s20",20,1,1,0,"raw","tested","bits 0-1 ignition, bit 2 times out about 18.5 s after key on (fuel pump candidate), bit 3 engine turning, bit 4 engine running"],["s22",22,1,1,0,"raw","raw","engine state code: 0E key on, 46 crank and cold run, 00 run, 04 stopped"],["s24",24,1,1,0,"raw","raw","10 until start completes"],["s26",26,1,1,0,"raw","raw","bit 6 engine stopped, bit 3 set while fuel is cold (filter heater candidate)"],["s28",28,1,1,0,"raw","raw","bits 3-4 brake, bit 5 clutch"],["s71",71,1,1,0,"raw","raw","03 key on and crank, 00 run, 02 stopped, bit 3 brake"],["z50",50,1,1,0,"raw","raw","zero in every log so far; EGR candidate"],["z51",51,1,1,0,"raw","raw","zero in every log so far; EGR candidate"],["z54",54,1,1,0,"raw","raw","zero in every log so far"],["z56",56,1,1,0,"raw","raw","zero in every log so far"]],"bits":[["brake_1",28,8,"tested"],["brake_2",28,16,"tested"],["brake_3",71,8,"tested"],["clutch",28,32,"tested"]],"state":{"ign":"(s20&3)==3","turning":"(s20&8)!=0","running":"(s20&16)!=0"},"derived":[["boost_rel","boost-baro","kPa","manifold minus barometric; a healthy turbo shows clearly positive values under load"],["rail_err","rail_t>0 ? rail-rail_t : NaN","bar","actual minus target"],["air_rev","rpm>300 ? maf_raw/rpm : NaN","raw/rpm","air per revolution; flat against rpm at full throttle means no boost"],["fuel_lph","0.00012*iq*rpm","L/h","4 strokes per 2 revolutions"],["air_kgh","0.0186*maf_raw","kg/h","estimate, about +-30 %: scale from full throttle with volumetric efficiency 0.9 assumed"],["lam","iq>0&&rpm>300 ? air_kgh/(fuel_lph*0.83*14.5) : NaN","lambda","estimate, inherits the air_kgh uncertainty"],["vdiff","batt-adapter_v","V","ECU supply minus OBD pin 16; drifting apart points at an ECU ground or feed"],["gr","speed>8 ? rpm/speed : NaN","rpm/kmh",""],["gear","clutch||!(gr>0) ? 0 : gr>95 ? 1 : gr>55 ? 2 : gr>38 ? 3 : gr>29 ? 4 : gr>21 ? 5 : 0","n","0 when unknown"]],"mode":[["idle","pedal\u003c3 && speed\u003c3"],["overrun","iq==0 && rpm>1100"],["wot","pedal>=230"],["load","true"]],"timers":[["s16_b2","(s16&4)!=0","glow candidate"],["s20_b2","(s20&4)!=0","fuel pump prime candidate"],["s26_b3","(s26&8)!=0","fuel filter heater candidate"],["s22_46","s22==0x46","cold run phase: 120 s cold, 1 s warm"]],"known_bytes":[[1,6,"first two stored DTCs with their status bytes"],[33,34,"camshaft speed, same raw value as rpm"]],"timer_ctx":"coolant","ctx":["coolant","iat","fuel_temp","rpm","iq","pedal","clutch","rail_err","maf_v","batt","adapter_v"],"env":["coolant","iat","ambient","fuel_temp","baro","batt","adapter_v","dtc_n"],"corr":["rpm","iq","coolant","speed","pedal","boost","batt","maf_raw","since_start"],"bins":{"coolant":[25,45,65],"cols":["rpm","iq","pedal","maf_raw","maf_v","air_rev","boost_rel","rail_err","lam","batt"]},"markers":[["smoke_black","SİYAH DUMAN"],["smoke_white","BEYAZ DUMAN"],["noise","ISLIK / SES"],["no_power","ÇEKİŞ YOK"],["stall","STOP ETTİ"],["jerk","SARSINTI"]]},"wants":[{"id":"W-KEYON","say":"Marştan önce kontak açık 5 sn bekle","gate":"st=='key_on' && rpm==0","show":"st=='key_on'","need_s":5,"since":"2026-12-01"},{"id":"W-COLD","say":"Soğuk marş: pedala dokunma, 10 sn","gate":"mode=='idle' && coolant\u003c25 && since_start>3","show":"coolant\u003c25 && st!='afterrun'","need_s":8,"since":"2026-12-01"},{"id":"W-WOT","say":"3. vites tam gaz 1500 > 3300","gate":"st=='run' && coolant>=50 && pedal>=200 && rpm>=1300 && rpm\u003c=3400","show":"st=='run' && coolant>=50","need_s":12,"since":"2026-12-01"},{"id":"W-OVERRUN","say":"Vitesteyken gazı bırak 3000 > 1500","gate":"mode=='overrun' && coolant>=50 && rpm>=1500","show":"st=='run' && coolant>=50","need_s":8,"since":"2026-12-01"},{"id":"W-STEADY","say":"4. vites sabit 2000 devir 10 sn","gate":"st=='run' && coolant>=50 && gear==4 && abs(rpm-2000)\u003c150 && pedal\u003c200","show":"st=='run' && coolant>=50","need_s":10,"since":"2026-12-01"},{"id":"W-HOTIDLE","say":"Sıcak rölanti 30 sn","gate":"mode=='idle' && coolant>=75","show":"st=='run' && coolant>=75","need_s":30,"since":"2026-12-01"},{"id":"W-LONG","say":"20 dk kesintisiz sürüş","gate":"st=='run' && since_start>1200 && speed>30","show":"st=='run'","need_s":60,"since":"2026-12-01"}]};
+(function () {
+  'use strict';
+  const K = KWPLOG, $ = (id) => document.getElementById(id);
+  const cp = K.compileProfile(CONFIG.profile);
+  const TEXT = { idle: 'HAZIR', setup: 'ADAPTÖR HAZIRLANIYOR', wait: 'KONTAK BEKLENİYOR', rec: 'KAYIT', link: 'BAĞLANTI KOPTU, DENENİYOR' };
+  const UUID16 = (n) => '0000' + n + '-0000-1000-8000-00805f9b34fb';
+  // Service, notify characteristic, write characteristic of the ELM327 BLE layouts seen in the field.
+  const LAYOUTS = [
+    ['e7810a71-73ae-499d-8c15-faa9aef0c3f2', 'bef8d6c9-9c21-4c9e-b632-bd58c1009f9f', 'bef8d6c9-9c21-4c9e-b632-bd58c1009f9f'],
+    [UUID16('18f0'), UUID16('2af0'), UUID16('2af1')],
+    [UUID16('ffe0'), UUID16('ffe1'), UUID16('ffe1')],
+    [UUID16('fff0'), UUID16('fff1'), UUID16('fff2')],
+  ];
+  const NAMES = ['vLinker', 'VLINKER', 'Vlinker', 'Vgate', 'VGATE', 'IOS-Vlink', 'Android-Vlink', 'OBD', 'ELM'];
+  const store = { get: (k, d) => { try { return localStorage.getItem('kwplog.' + k) ?? d; } catch (e) { return d; } },
+    set: (k, v) => { try { localStorage.setItem('kwplog.' + k, v); } catch (e) { /* private mode */ } } };
+
+  const tailLines = [];
+  function tail(text) {
+    tailLines.push(new Date().toTimeString().slice(0, 8) + ' ' + text);
+    if (tailLines.length > 14) tailLines.shift();
+    $('tail').textContent = tailLines.join('\n');
+  }
+  let flashTimer = null;
+  function flash(text, bad) {
+    const el = $('flash');
+    el.textContent = text;
+    el.style.background = bad ? '#8e2a25' : '#1f6f3a';
+    el.style.display = 'block';
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => { el.style.display = 'none'; }, 2200);
+  }
+
+  // ---------------------------------------------------------------- storage: IndexedDB, memory when it is refused
+
+  const sessions = new Map();   // sid -> { sid, t0, n, blocks, bytes, open, sent, shared }
+  const memory = new Map();     // sid -> lines, used only without IndexedDB
+  let db = null, pending = [], dirty = new Set(), flushing = null;
+
+  function request(req) {
+    return new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function openDb() {
+    try {
+      const open = indexedDB.open('kwplog', 1);
+      open.onupgradeneeded = () => {
+        open.result.createObjectStore('lines', { keyPath: ['sid', 'i'] });
+        open.result.createObjectStore('ses', { keyPath: 'sid' });
+      };
+      db = await request(open);
+      for (const meta of await request(db.transaction('ses').objectStore('ses').getAll())) {
+        meta.open = false;   // a session still marked open was cut off by a closed page
+        sessions.set(meta.sid, meta);
+      }
+    } catch (error) {
+      db = null;
+      tail('depo açılamadı, kayıt sadece bu sayfa açıkken durur: ' + error);
+    }
+  }
+
+  /* Writes everything queued so far. Calls made while a write is running wait for it and then write what is left. */
+  async function flush() {
+    while (flushing) await flushing;
+    if (!pending.length && !dirty.size) return;
+    const lines = pending, metas = Array.from(dirty, (sid) => sessions.get(sid)).filter(Boolean);
+    pending = [];
+    dirty = new Set();
+    if (!db) {
+      for (const line of lines) {
+        if (!memory.has(line.sid)) memory.set(line.sid, []);
+        memory.get(line.sid)[line.i] = line.s;
+      }
+      return;
+    }
+    flushing = new Promise((resolve) => {
+      const tx = db.transaction(['lines', 'ses'], 'readwrite');
+      for (const line of lines) tx.objectStore('lines').put(line);
+      for (const meta of metas) tx.objectStore('ses').put(meta);
+      let failed = false;
+      tx.oncomplete = resolve;
+      tx.onerror = tx.onabort = () => {
+        if (failed) return;
+        failed = true;
+        pending = lines.concat(pending);   // keep them for the next try
+        for (const meta of metas) dirty.add(meta.sid);
+        tail('yazma hatası: ' + tx.error);
+        resolve();
+      };
+    });
+    await flushing;
+    flushing = null;
+  }
+
+  async function readLines(sid, from, count) {
+    await flush();
+    if (!db) return (memory.get(sid) || []).slice(from, from + count);
+    const range = IDBKeyRange.bound([sid, from], [sid, from + count - 1]);
+    return (await request(db.transaction('lines').objectStore('lines').getAll(range))).map((line) => line.s);
+  }
+
+  async function dropSession(sid) {
+    await flush();
+    sessions.delete(sid);
+    memory.delete(sid);
+    if (!db) return;
+    const tx = db.transaction(['lines', 'ses'], 'readwrite');
+    tx.objectStore('lines').delete(IDBKeyRange.bound([sid, 0], [sid, Infinity]));
+    tx.objectStore('ses').delete(sid);
+    await new Promise((resolve) => { tx.oncomplete = tx.onerror = resolve; });
+  }
+
+  const out = {
+    open(header) {
+      sessions.set(header.sid, { sid: header.sid, t0: header.t0, n: 0, blocks: 0, bytes: 0, open: true, sent: 0, shared: false });
+      this.line(header.sid, header);
+      tail('kayıt başladı ' + header.sid);
+      drawList();
+    },
+    line(sid, record) {
+      const meta = sessions.get(sid), text = JSON.stringify(record);
+      pending.push({ sid, i: meta.n++, s: text });
+      meta.bytes += text.length + 1;
+      if (record.k === 'b') meta.blocks++;
+      dirty.add(sid);
+      if (pending.length >= 40) flush();
+    },
+    close(sid, why) {
+      const meta = sessions.get(sid);
+      if (meta) meta.open = false;
+      dirty.add(sid);
+      flush();
+      tail('kayıt bitti ' + sid + ' (' + why + ')');
+      drawList();
+    },
+  };
+
+  // ---------------------------------------------------------------- Bluetooth LE link
+
+  const ble = {
+    device: null, notify: null, writer: null, plain: false, onData: null, onLost: null, name: '',
+
+    /* The known layouts, led by one typed into the settings when the adapter turns out to use another. */
+    layouts() {
+      const custom = $('optLayout').value.trim().toLowerCase().split(/[\s,;]+/).filter(Boolean)
+        .map((id) => (/^[0-9a-f]{4}$/.test(id) ? UUID16(id) : id));
+      return custom.length === 3 ? [custom].concat(LAYOUTS) : LAYOUTS;
+    },
+
+    async pick(all) {
+      const services = this.layouts().map((layout) => layout[0]);
+      this.device = await navigator.bluetooth.requestDevice(all ? { acceptAllDevices: true, optionalServices: services }
+        : { filters: NAMES.map((namePrefix) => ({ namePrefix })), optionalServices: services });
+      this.name = this.device.name || '?';
+      this.device.addEventListener('gattserverdisconnected', () => { if (this.onLost) this.onLost(); });
+    },
+
+    async attach() {
+      const server = await this.device.gatt.connect();
+      let pair = null;
+      for (const [service, notify, write] of this.layouts()) {
+        try {
+          const found = await server.getPrimaryService(service);
+          pair = [await found.getCharacteristic(notify), await found.getCharacteristic(write)];
+          break;
+        } catch (error) { /* not this layout */ }
+      }
+      if (!pair) throw new Error('adaptörde bilinen bir seri servis yok (ayar: özel BLE düzeni)');
+      [this.notify, this.writer] = pair;
+      this.plain = !!(this.writer.properties && this.writer.properties.writeWithoutResponse && this.writer.writeValueWithoutResponse);
+      this.notify.addEventListener('characteristicvaluechanged', (event) => {
+        const view = event.target.value;
+        if (this.onData) this.onData(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+      });
+      await this.notify.startNotifications();
+    },
+
+    async write(bytes) {
+      for (let i = 0; i < bytes.length; i += 20) {
+        const part = bytes.slice(i, i + 20);
+        if (this.plain) await this.writer.writeValueWithoutResponse(part);
+        else if (this.writer.writeValueWithResponse) await this.writer.writeValueWithResponse(part);
+        else await this.writer.writeValue(part);
+      }
+    },
+
+    close() {
+      try { if (this.device && this.device.gatt.connected) this.device.gatt.disconnect(); } catch (error) { /* already gone */ }
+    },
+  };
+
+  // ---------------------------------------------------------------- recording
+
+  let recorder = null, link = null, stopping = false, tracker = null, lastSample = null, lastAt = 0, rate = 0, lock = null;
+  const wants = CONFIG.wants.map((want) => ({ id: want.id, say: want.say, need: want.need_s,
+    gate: K.compileExpr(want.gate, cp.known), show: want.show ? K.compileExpr(want.show, cp.known) : null,
+    key: 'want.' + want.id + '.' + (want.since || ''), got: 0 }));
+  for (const want of wants) want.got = Number(store.get(want.key, 0)) || 0;
+
+  async function keepAwake() {
+    try {
+      if ('wakeLock' in navigator && !document.hidden) lock = await navigator.wakeLock.request('screen');
+    } catch (error) { lock = null; }
+  }
+
+  function setState(state) {
+    $('state').textContent = TEXT[state] || state;
+    $('state').className = state;
+    $('go').textContent = state === 'idle' ? 'BAĞLAN' : 'DURDUR';
+  }
+
+  function onBlock(record, data) {
+    const now = record.t / 1000;
+    const sample = tracker.push(now, data, record.v);
+    const step = lastSample && !sample.joined ? Math.min(now - lastSample.t, 2.5) : 0;
+    if (step) rate = rate ? rate * 0.9 + 0.1 / step : 1 / step;
+    for (const want of wants) {
+      if (want.got >= want.need || !step || !want.gate(sample)) continue;
+      want.got += step;
+      store.set(want.key, want.got.toFixed(1));
+      if (want.got >= want.need) flash('TAMAM: ' + want.say);
+    }
+    lastSample = sample;
+    lastAt = Date.now();
+    draw();
+  }
+
+  function draw() {
+    const s = lastSample, meta = recorder && recorder.ses ? sessions.get(recorder.ses.sid) : null;
+    $('info').textContent = (link && link.name ? link.name + ' ' : '') + (lock ? '' : '· ekran kilidi açık kalmıyor ') +
+      (meta ? '· ' + meta.blocks + ' blok ' + rate.toFixed(1) + '/sn' : '');
+    if (!s) return;
+    const n = (v, d) => (typeof v === 'number' && isFinite(v) ? v.toFixed(d || 0) : '-');
+    $('live').textContent = s.mode + '  devir ' + n(s.rpm) + '  yakıt ' + n(s.iq) + '  pedal ' + n(s.pedal) + '\n' +
+      'turbo ' + n(s.boost_rel) + ' kPa  hava ' + n(s.maf_raw) + '  lambda ' + n(s.lam, 2) + '\n' +
+      'su ' + n(s.coolant) + '  akü ' + n(s.batt, 1) + '/' + n(s.adapter_v, 1) + '  hız ' + n(s.speed) + '  kod ' + n(s.dtc_n);
+    const open = wants.filter((want) => want.got < want.need && (!want.show || want.show(s))).slice(0, 3);
+    $('wants').innerHTML = '';
+    for (const want of open) {
+      const el = document.createElement('div');
+      el.textContent = 'İSTENEN  ' + want.say + '  ' + want.got.toFixed(0) + '/' + want.need + ' sn';
+      $('wants').appendChild(el);
+    }
+  }
+
+  async function start(demo) {
+    stopping = false;
+    if (demo) link = new K.SimElm(new K.DemoCar(cp), { delay: 450 });
+    else {
+      if (!navigator.bluetooth) {
+        flash('Bu tarayıcıda Web Bluetooth yok. Bluefy ile aç.', true);
+        return;
+      }
+      await ble.pick($('optAll').checked);
+      link = ble;
+      await ble.attach();
+    }
+    tracker = new K.Tracker(cp);
+    lastSample = null;
+    const elm = new K.Elm(link, { now: () => performance.now() });
+    recorder = new K.Recorder({
+      elm, profile: CONFIG.profile, out, now: () => performance.now(),
+      meta: { app: CONFIG.build, dev: link.name, ua: navigator.userAgent.slice(0, 120), src: demo ? 'demo' : 'phone' },
+      onBlock, onState: setState,
+      reconnect: async () => {
+        for (;;) {
+          if (stopping) throw new Error('stopped');
+          try {
+            if (demo) link.restore();
+            else await ble.attach();
+            return;
+          } catch (error) {
+            tail('yeniden bağlanma: ' + error.message);
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+          }
+        }
+      },
+    });
+    keepAwake();
+    startGps();
+    tail('bağlandı: ' + link.name);
+    recorder.run().catch((error) => tail('kaydedici durdu: ' + error)).then(async () => {
+      await flush();
+      ble.close();
+      stopGps();
+      recorder = null;
+      setState('idle');
+      drawList();
+    });
+  }
+
+  $('go').onclick = async () => {
+    if (recorder) {
+      stopping = true;
+      recorder.stop();
+      if (link === ble) ble.close();   // ends a pending exchange at once
+      return;
+    }
+    try {
+      await start(false);
+    } catch (error) {
+      tail('bağlanamadı: ' + error.message);
+      flash('Bağlanamadı: ' + error.message, true);
+      setState('idle');
+    }
+  };
+  $('demo').onclick = () => { if (!recorder) start(true).catch((error) => tail(String(error))); };
+
+  for (const [name, label] of CONFIG.profile.markers.concat([['note', 'NOT YAZ']])) {
+    const button = document.createElement('button');
+    button.textContent = label;
+    button.onclick = () => {
+      const text = name === 'note' ? prompt('Not') : '';
+      if (name === 'note' && !text) return;
+      if (recorder && recorder.mark(name, text)) flash(label + ' kaydedildi');
+      else flash('Kayıt açık değil, gözlem yazılmadı', true);
+    };
+    $('marks').appendChild(button);
+  }
+
+  // ---------------------------------------------------------------- export, live upload, position
+
+  async function fileOf(sid) {
+    const meta = sessions.get(sid);
+    return new File([(await readLines(sid, 0, meta.n)).join('\n') + '\n'], 'kwp-' + sid + '.jsonl', { type: 'text/plain' });
+  }
+
+  async function share(sids) {
+    const files = [];
+    for (const sid of sids) files.push(await fileOf(sid));
+    if (!files.length) return;
+    try {
+      if (navigator.canShare && navigator.canShare({ files })) await navigator.share({ files });
+      else {
+        for (const file of files) {
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(file);
+          a.download = file.name;
+          a.click();
+        }
+      }
+      for (const sid of sids) {
+        sessions.get(sid).shared = true;
+        dirty.add(sid);
+      }
+      flush();
+    } catch (error) {
+      if (error.name !== 'AbortError') tail('gönderilemedi: ' + error.message);
+    }
+    drawList();
+  }
+
+  function caption(meta) {
+    return meta.sid + '  ' + meta.blocks + ' blok ' + Math.ceil(meta.bytes / 1024) + ' kB' +
+      (meta.open ? '  AÇIK' : '') + (meta.shared ? '  ✓' : '') + (meta.sent >= meta.n && meta.sent ? '  ⇡' : '');
+  }
+
+  /* Counts move while a session is open; only the captions are redrawn so a tap never lands on a rebuilt button. */
+  function refreshList() {
+    for (const el of $('list').querySelectorAll('span[data-sid]')) {
+      const meta = sessions.get(el.dataset.sid);
+      if (meta) el.textContent = caption(meta);
+    }
+  }
+
+  function drawList() {
+    const list = $('list');
+    list.innerHTML = '';
+    const all = Array.from(sessions.values()).sort((a, b) => (a.sid < b.sid ? 1 : -1));
+    if (!all.length) list.textContent = 'kayıt yok';
+    for (const meta of all) {
+      const row = document.createElement('div'), name = document.createElement('span');
+      name.dataset.sid = meta.sid;
+      name.textContent = caption(meta);
+      const send = document.createElement('button'), copy = document.createElement('button'), kill = document.createElement('button');
+      send.textContent = 'GÖNDER';
+      send.onclick = () => share([meta.sid]);
+      copy.textContent = 'KOPYALA';
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(await (await fileOf(meta.sid)).text());
+          flash('Panoya kopyalandı');
+        } catch (error) { flash('Kopyalanamadı: ' + error.message, true); }
+      };
+      kill.textContent = 'SİL';
+      kill.disabled = meta.open;
+      kill.onclick = async () => {
+        if (!confirm(meta.sid + ' silinsin mi?' + (meta.shared || meta.sent >= meta.n ? '' : ' Henüz gönderilmedi.'))) return;
+        await dropSession(meta.sid);
+        drawList();
+      };
+      row.append(name, send, copy, kill);
+      list.appendChild(row);
+    }
+  }
+
+  $('shareAll').onclick = () => share(Array.from(sessions.values()).filter((m) => !m.open && !m.shared).map((m) => m.sid));
+  $('wipe').onclick = async () => {
+    const gone = Array.from(sessions.values()).filter((m) => !m.open && (m.shared || (m.sent && m.sent >= m.n)));
+    if (!gone.length || !confirm(gone.length + ' gönderilmiş kayıt telefondan silinsin mi?')) return;
+    for (const meta of gone) await dropSession(meta.sid);
+    drawList();
+  };
+
+  let pushing = false;
+  async function push() {
+    const base = $('optSink').value.trim().replace(/\/$/, '');
+    if (!base || pushing || !navigator.onLine) return;
+    pushing = true;
+    try {
+      for (const meta of Array.from(sessions.values())) {
+        while (meta.sent < meta.n) {
+          const lines = await readLines(meta.sid, meta.sent, 400);
+          if (!lines.length) break;
+          const reply = await fetch(base + '/a?sid=' + meta.sid + '&off=' + meta.sent, { method: 'POST', body: lines.join('\n') });
+          if (reply.status !== 200 && reply.status !== 409) throw new Error('HTTP ' + reply.status);
+          meta.sent = (await reply.json()).n;   // on 409 the receiver says how much it holds
+          dirty.add(meta.sid);
+        }
+      }
+    } catch (error) {
+      tail('aktarım: ' + error.message);
+    }
+    pushing = false;
+  }
+
+  let watch = null, lastFix = 0;
+  function startGps() {
+    if (!$('optGps').checked || !navigator.geolocation || watch !== null) return;
+    watch = navigator.geolocation.watchPosition((position) => {
+      if (!recorder || Date.now() - lastFix < 1000) return;
+      lastFix = Date.now();
+      const c = position.coords, round = (v, k) => (typeof v === 'number' && isFinite(v) ? Math.round(v * k) / k : null);
+      recorder.position({ la: round(c.latitude, 1e5), lo: round(c.longitude, 1e5), sp: round(c.speed * 3.6, 10),
+        al: round(c.altitude, 10), ac: round(c.accuracy, 1) });
+    }, (error) => tail('konum: ' + error.message), { enableHighAccuracy: true, maximumAge: 1000 });
+  }
+  function stopGps() {
+    if (watch !== null) navigator.geolocation.clearWatch(watch);
+    watch = null;
+  }
+
+  // ---------------------------------------------------------------- page life
+
+  $('optAll').checked = store.get('all', '') === '1';
+  $('optGps').checked = store.get('gps', '') === '1';
+  $('optSink').value = store.get('sink', '');
+  $('optLayout').value = store.get('layout', '');
+  $('optLayout').onchange = () => store.set('layout', $('optLayout').value.trim());
+  $('optAll').onchange = () => store.set('all', $('optAll').checked ? '1' : '');
+  $('optGps').onchange = () => store.set('gps', $('optGps').checked ? '1' : '');
+  $('optSink').onchange = () => store.set('sink', $('optSink').value.trim());
+
+  document.addEventListener('visibilitychange', () => {
+    if (recorder) recorder.note(document.hidden ? 'hidden' : 'visible');
+    if (document.hidden) flush();
+    else keepAwake();
+  });
+  window.addEventListener('pagehide', () => { flush(); });
+  setInterval(() => {
+    flush();
+    push();
+    refreshList();
+    if (recorder && lastAt && Date.now() - lastAt > 5000) draw();
+  }, 2000);
+
+  setState('idle');
+  tail('kwplog ' + CONFIG.build + ' · ' + CONFIG.profile.id + ' rev ' + CONFIG.profile.rev);
+  openDb().then(drawList);
+  if (/[?&]sim\b/.test(location.search)) start(true).catch((error) => tail(String(error)));
+})();
+</script>
+</body>
+</html>
