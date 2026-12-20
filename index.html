@@ -222,9 +222,11 @@
   <summary>modül taraması</summary>
   <p class="note">Yakıt ibresini ve ışığını gösterge paneli yönetir, motor beyni değil. Bu tarama vLinker’ın bağlı olduğu hatta
     (OBD 7. pin) hangi modüllerin cevap verdiğini bulur ve onlardan okunabilen her şeyi kaydeder. Sadece okuma komutu gönderir.
-    Kontak açık, motor kapalı olsun; tarama sürerken kayıt yapılmaz ve ekran kilitlenmemeli. Önce hızlı taramayı yap (5–10 dk);
-    gösterge paneli çıkmazsa yavaş taramayı dene (15–20 dk). BULUNANLARI OKU, taramayı tekrarlamadan önceki taramaların bulduğu
-    modülleri okur ve daha önce cevap alınan istekleri atlar.</p>
+    Kontak açık olsun; uzun taramada motor açık havada rölantide çalışabilir, akü voltajı düşmez. Tarama sürerken kayıt yapılmaz
+    ve ekran kilitlenmemeli. Önce hızlı taramayı yap (5–10 dk); gösterge paneli çıkmazsa yavaş taramayı dene (15–20 dk).
+    Bağlantı koparsa tarama yeniden bağlanmayı dener; yavaş tarama yine de yarıda kalırsa YAVAŞ TARAMA kaldığı yerden devam
+    eder. BULUNANLARI OKU, taramayı tekrarlamadan önceki taramaların bulduğu modülleri okur ve daha önce cevap alınan istekleri
+    atlar.</p>
   <div class="grid2"><button id="scanFast">HIZLI TARAMA</button><button id="scanSlow">YAVAŞ TARAMA</button></div>
   <button id="scanKnown">BULUNANLARI OKU</button>
   <div class="meter" id="scanMeter" hidden><i></i></div>
@@ -3591,22 +3593,46 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
 
   const scanSeconds = () => Math.round((Date.now() - scan.t0) / 1000);
 
-  /* After a read the adapter never finished: if it no longer answers either, the link is attached again and the
-   * adapter set up from scratch, as the recorder does after a drop. The read that hung is not asked again. */
+  /* After a read the adapter never finished, or a dropped link. If the adapter still answers, that is all; else the
+   * link is attached again, every few seconds for a minute, and the adapter set up from scratch, as the recorder does
+   * after a drop. The read that hung is not asked again. */
   async function recover(elm, line) {
     try {
       await elm.exchange('ATI', 3000);
       line({ k: 'recover', how: 'adapter answered' });
       return;
     } catch (error) {
-      if (!(error instanceof K.ElmTimeout)) throw error;
+      if (!(error instanceof K.ElmTimeout || error instanceof K.LinkLost)) throw error;
     }
+    if (++scan.relinks > 8) throw new K.LinkLost('link dropped too often, scan left');
+    const lostAt = Date.now();
     ble.close();
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    await ble.attach();
-    elm.revive();
-    await elm.setup();
-    line({ k: 'recover', how: 'link attached again' });
+    for (let tries = 1; ; tries++) {
+      await new Promise((resolve) => setTimeout(resolve, tries === 1 ? 1500 : 3000));
+      if (scan.stop) throw new K.LinkLost('stopped');
+      try {
+        await ble.attach();
+        elm.revive();
+        await elm.setup();
+        line({ k: 'recover', how: 'link attached again', tries, ms: Date.now() - lostAt, s: scanSeconds() });
+        return;
+      } catch (error) {
+        ble.close();
+        if (tries >= 20) {
+          line({ k: 'recover', how: 'gave up', tries, s: scanSeconds() });
+          throw new K.LinkLost('could not attach again: ' + String((error && error.message) || error).slice(0, 120));
+        }
+      }
+    }
+  }
+
+  // battery voltage as the adapter reads it, now and then: an adapter that goes to sleep below some voltage drops the link
+  async function voltageNow(elm, line) {
+    try {
+      line({ k: 'v', v: await elm.voltage(), s: scanSeconds() });
+    } catch (error) {
+      if (!(error instanceof K.ElmTimeout || error instanceof K.LinkLost)) throw error;
+    }
   }
 
   // the adapter's receive filters back to their defaults
@@ -3658,10 +3684,15 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     const wake = async () => {
       let woke;
       try {
+        if (elm.needsSetup) {
+          line({ k: 'reset', a: A, s: scanSeconds() });
+          await elm.setup();
+        }
         woke = await hit.wake();
       } catch (error) {
-        if (!(error instanceof K.ElmTimeout)) throw error;
-        if (++unit.hangs >= 3) throw new GiveUp('adaptör üç kez takıldı, bu modül bırakıldı');
+        if (scan.stop || !(error instanceof K.ElmTimeout || error instanceof K.LinkLost)) throw error;
+        if (error instanceof K.LinkLost) line({ k: 'lost', a: A, s: scanSeconds() });
+        else if (++unit.hangs >= 3) throw new GiveUp('adaptör üç kez takıldı, bu modül bırakıldı');
         await recover(elm, line);
         woke = await hit.wake();
       }
@@ -3675,8 +3706,9 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       try {
         answer = unit.way === 'addr' ? await kwp.read(command, 4000) : await readBare(elm, command, 4000);
       } catch (error) {
-        if (!(error instanceof K.ElmTimeout)) throw error;
-        answer = { err: 'adapter timeout', hang: true };
+        if (error instanceof K.ElmTimeout) answer = { err: 'adapter timeout', hang: true };
+        else if (error instanceof K.LinkLost && !scan.stop) answer = { err: 'link lost', lost: true };
+        else throw error;
       }
       if (check) line({ k: 'check', a: A, c: command, ok: !!answer.p });
       else {
@@ -3700,9 +3732,9 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         }
         line(record);
       }
-      if (answer.hang) {
-        line({ k: 'hang', a: A, c: command, s: scanSeconds() });
-        if (++unit.hangs >= 3) throw new GiveUp('adaptör üç kez takıldı, bu modül bırakıldı');
+      if (answer.hang || answer.lost) {
+        line({ k: answer.hang ? 'hang' : 'lost', a: A, c: command, s: scanSeconds() });
+        if (answer.hang && ++unit.hangs >= 3) throw new GiveUp('adaptör üç kez takıldı, bu modül bırakıldı');
         await recover(elm, line);
         if (!(await wake())) throw new GiveUp('takılmadan sonra uyanmadı');
         quiet = 0;
@@ -3794,8 +3826,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         }
       }
     } catch (error) {
-      if (!(error instanceof K.ElmTimeout)) throw error;
-      line({ k: 'note', a: A, x: 'adapter timeout during the trials' });
+      if (scan.stop || !(error instanceof K.ElmTimeout || error instanceof K.LinkLost)) throw error;
+      line({ k: 'note', a: A, x: 'adapter timeout or dropped link during the trials' });
       await recover(elm, line);
     }
     if (scan.stop) return;
@@ -3829,30 +3861,93 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
 
   const answering = (hits) => hits.map((hit) => '0x' + hx2(hit.a)).join(' ') || 'yok';
 
+  /* One probe of a sweep. A dropped link, or an adapter that stopped answering, is brought back and the probe made
+   * again; a second failure ends the scan. An adapter that restarted by itself is set up again first. */
+  async function probe(elm, line, protocol, wakeUp) {
+    if (elm.needsSetup) {
+      line({ k: 'reset', s: scanSeconds() });
+      await elm.setup();
+      await protocol();
+    }
+    try {
+      return await wakeUp();
+    } catch (error) {
+      if (scan.stop || !(error instanceof K.ElmTimeout || error instanceof K.LinkLost)) throw error;
+      line({ k: 'lost', x: String(error.message).slice(0, 120), s: scanSeconds() });
+      await recover(elm, line);
+      await protocol();
+      return wakeUp();
+    }
+  }
+
   async function scanFast(elm, line) {
-    await elm.exchange('ATSP5');
-    await elm.exchange('ATKW0');
+    const protocol = async () => {
+      await elm.exchange('ATSP5');
+      await elm.exchange('ATKW0');
+    };
+    await protocol();
     const hits = [], addresses = Array.from({ length: 256 }, (_, a) => a).filter((a) => a !== 0xf1);
     for (const [i, a] of addresses.entries()) {
       if (scan.stop) return;
-      const woke = await wakeFast(elm, a);
+      const woke = await probe(elm, line, protocol, () => wakeFast(elm, a));
       line(woke.up ? { k: 'fast', a: hx2(a), r: woke.r, kw: woke.kw } : { k: 'fast', a: hx2(a), r: woke.r });
       scan.probes++;
       if (woke.up) hits.push(hitOf(elm, { a, how: 'fast', b: '', kw: woke.kw }, null));
       scanProgress(((i + 1) / addresses.length) * 0.4, 'hızlı uyandırma 0x' + hx2(a) + ' · cevap veren: ' + answering(hits));
-      if (i % 16 === 15) scanSave();
+      if (i % 16 === 15) {
+        await voltageNow(elm, line);
+        scanSave();
+      }
     }
     await readAll(elm, line, hits, 0.4);
   }
 
+  // 5 baud addresses in the order tried: the ranges likelier to hold the cluster or a body unit first
+  const SLOW_ORDER = [[0x60, 0x6f], [0x40, 0x5f], [0x28, 0x2f], [0x10, 0x1f], [0x30, 0x37], [0x00, 0x7f]].reduce((list, [lo, hi]) => {
+    for (let a = lo; a <= hi; a++) if (list.indexOf(a) < 0) list.push(a);
+    return list;
+  }, []);
+
+  /* What slow sweeps cut short left behind, back to the last one that went through: the addresses they tried and the
+   * units they found. A new slow scan goes on from there. */
+  function slowBefore() {
+    const tried = new Set(), found = [];
+    for (const stored of scansStored()) {
+      if (stored.mode !== 'slow' || stored.sid === scan.sid) continue;
+      if (stored.end === 'done') break;
+      for (const text of String(stored.text || '').split('\n')) {
+        let r;
+        try {
+          r = JSON.parse(text);
+        } catch (error) { continue; }
+        if (r.k !== 'slow' || !r.a || !r.b) continue;
+        tried.add(r.b + ':' + r.a);
+        if (r.kw && !found.some((u) => hx2(u.a) === r.a && u.b === r.b)) found.push({ a: parseInt(r.a, 16), how: 'slow', b: r.b, kw: r.kw });
+      }
+    }
+    return { tried, found };
+  }
+
+  // a hit that reads only what stored scans got no answer to, the way the unit answered before
+  function knownHit(elm, unit, seen) {
+    const known = seen.get(hx2(unit.a));
+    return hitOf(elm, known ? Object.assign({}, unit, { header: known.header, good: known.good, id: known.id }) : unit,
+      known ? known.done : null);
+  }
+
   async function scanSlow(elm, line) {
-    await elm.exchange('ATSP4');
-    await elm.exchange('ATKW0');
-    const hits = [], bauds = [['10', '10400'], ['96', '9600']];
+    const protocol = async () => {
+      await elm.exchange('ATSP4');
+      await elm.exchange('ATKW0');
+    };
+    await protocol();
+    const before = slowBefore(), units = [], bauds = [['10', '10400'], ['96', '9600']];
+    if (before.tried.size) line({ k: 'resume', tried: before.tried.size, found: before.found.map((u) => hx2(u.a) + ' ' + u.b) });
     for (const [j, [baud, rate]] of bauds.entries()) {
-      for (let a = 0; a < 0x80; a++) {
+      for (const [i, a] of SLOW_ORDER.entries()) {
         if (scan.stop) return;
-        const woke = await wakeSlow(elm, a, baud);
+        if (before.tried.has(rate + ':' + hx2(a))) continue;
+        const woke = await probe(elm, line, protocol, () => wakeSlow(elm, a, baud));
         if (woke.refused) {
           line({ k: 'note', x: 'adapter refused ' + woke.refused });
           if (/^ATIB/.test(woke.refused)) break;
@@ -3861,23 +3956,24 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         }
         line(woke.up ? { k: 'slow', a: hx2(a), b: rate, r: woke.r, kw: woke.kw } : { k: 'slow', a: hx2(a), b: rate, r: woke.r });
         scan.probes++;
-        if (woke.up) hits.push(hitOf(elm, { a, how: 'slow', b: rate, kw: woke.kw }, null));
-        scanProgress(((j * 0x80 + a + 1) / (2 * 0x80)) * 0.6, '5 baud uyandırma, ' + rate + ' · 0x' + hx2(a) + ' · cevap veren: ' +
-          answering(hits));
-        if (a % 16 === 15) scanSave();
+        if (woke.up) units.push({ a, how: 'slow', b: rate, kw: woke.kw });
+        scanProgress(((j * SLOW_ORDER.length + i + 1) / (2 * SLOW_ORDER.length)) * 0.6, '5 baud uyandırma, ' + rate + ' · 0x' + hx2(a) +
+          ' · cevap veren: ' + answering(before.found.concat(units)) + (before.tried.size ? ' · yarım kalan taramadan devam' : ''));
+        if (scan.probes % 16 === 0) {
+          await voltageNow(elm, line);
+          scanSave();
+        }
       }
     }
-    await readAll(elm, line, hits, 0.6);
+    for (const unit of before.found) if (!units.some((u) => u.a === unit.a && u.b === unit.b)) units.push(unit);
+    const { seen } = knownUnits();
+    await readAll(elm, line, units.map((unit) => knownHit(elm, unit, seen)), 0.6);
   }
 
   async function scanKnown(elm, line) {
     const { units, seen } = knownUnits();
     line({ k: 'plan', units: units.map((u) => u.how + ' ' + hx2(u.a) + (u.b ? ' ' + u.b : '')) });
-    await readAll(elm, line, units.map((u) => {
-      const known = seen.get(hx2(u.a));
-      return hitOf(elm, known ? Object.assign({}, u, { header: known.header, good: known.good, id: known.id }) : u,
-        known ? known.done : null);
-    }), 0);
+    await readAll(elm, line, units.map((u) => knownHit(elm, u, seen)), 0);
   }
 
   async function runScan(mode) {
@@ -3892,7 +3988,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     await ble.pick($('optAll').checked);
     await ble.attach();
     const wall = new Date(), st = fuelNow();
-    scan = { mode, sid: 'scan-' + K.stamp(wall), t0: wall.getTime(), lines: [], found: [], probes: 0, stop: false, end: '', note: '' };
+    scan = { mode, sid: 'scan-' + K.stamp(wall), t0: wall.getTime(), lines: [], found: [], probes: 0, stop: false, end: '', note: '',
+      relinks: 0 };
     const line = (record) => scan.lines.push(JSON.stringify(record));
     drawScan();
     // the tank as the page estimates it, so scans made at different levels can be lined up against a byte
