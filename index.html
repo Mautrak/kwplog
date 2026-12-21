@@ -1630,8 +1630,12 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
 (function () {
   'use strict';
   const K = KWPLOG, $ = (id) => document.getElementById(id);
-  // this page's own revision, raised with each change to it: CONFIG.build names the profile, not the page
-  const PAGE_REV = '20261221-5';
+  /* This page's version, MAJOR.MINOR.PATCH: a new feature raises the middle number, a fix the last one. 1.0.0 is the
+   * first page; CONFIG.build names the profile build, not the page. Pages up to 20261221-5 knew only dated revisions
+   * and look for one when they check the site for a newer page, so the comment line below carries this version in
+   * that form, and changes with it:
+   * const PAGE_REV = '1-10-1' */
+  const PAGE_REV = '1.10.1';
   const cp = K.compileProfile(CONFIG.profile);
   const TEXT = { idle: 'HAZIR', setup: 'ADAPTÖR HAZIRLANIYOR', wait: 'KONTAK BEKLENİYOR', rec: 'KAYIT', link: 'BAĞLANTI KOPTU, DENENİYOR' };
   const UUID16 = (n) => '0000' + n + '-0000-1000-8000-00805f9b34fb';
@@ -4720,21 +4724,26 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   buildTiles();
   drawScan();
   setState('idle');
-  tail('kwplog sayfa ' + PAGE_REV + ' · profil ' + CONFIG.build + ' · ' + CONFIG.profile.id + ' rev ' + CONFIG.profile.rev);
+  tail('kwplog v' + PAGE_REV + ' · profil ' + CONFIG.profile.id + ' rev ' + CONFIG.profile.rev);
 
   /* A newer page on the site. The page asks the site for itself, past every cache, when it opens, when it comes back
-   * into view and every half hour, and when the revision there is not this one says so under the header. It reloads
-   * only when that is tapped, and not while a recording or a scan runs, which a reload would end. */
+   * into view and every half hour, and when the version there is higher than this one says so under the header. It
+   * reloads only when that is tapped, and not while a recording or a scan runs, which a reload would end. */
   let newerAt = 0;
+  const higher = (a, b) => {
+    const x = a.split('.').map(Number), y = b.split('.').map(Number);
+    for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
+    return false;
+  };
   function checkNewer() {
     if (!/^https?:$/.test(location.protocol) || Date.now() - newerAt < 60e3) return;
     newerAt = Date.now();
     fetch(location.pathname + '?rev=' + Date.now(), { cache: 'no-store' })
       .then((response) => (response.ok ? response.text() : ''))
       .then((text) => {
-        const m = /const PAGE_REV = '([0-9-]{6,20})'/.exec(text);
-        if (!m || m[1] === PAGE_REV) return;
-        $('newer').textContent = 'Sayfanın yeni sürümü var (' + m[1] + ') · yenilemek için dokun';
+        const m = /const PAGE_REV = '(\d{1,4}\.\d{1,4}\.\d{1,4})'/.exec(text);
+        if (!m || !higher(m[1], PAGE_REV)) return;
+        $('newer').textContent = 'Sayfanın yeni sürümü var: v' + m[1] + ' · yenilemek için dokun';
         $('newer').hidden = false;
       })
       .catch(() => {});
