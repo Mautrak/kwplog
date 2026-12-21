@@ -162,6 +162,8 @@
     border: 1px solid var(--line); border-radius: 8px; padding: 9px; margin-top: 4px; }
   input[type=checkbox] { width: 18px; height: 18px; vertical-align: -3px; margin-right: 6px; }
   #tail { color: var(--dim); font: 12px/1.35 var(--mono); white-space: pre-wrap; word-break: break-all; }
+  #newer { display: block; width: 100%; margin-top: 10px; min-height: 44px; background: rgba(251, 179, 21, .14);
+    border-color: var(--warning); }
   #flash { position: fixed; left: 12px; right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); z-index: 30; padding: 12px;
     border-radius: 10px; background: #1f6f3a; color: #fff; text-align: center; font-weight: 600; display: none; }
 </style>
@@ -172,6 +174,7 @@
   <div id="chips"></div>
   <button id="go">BAĞLAN</button>
 </header>
+<button id="newer" hidden></button>
 
 <section id="dash" aria-label="canlı veri">
   <div id="hero">
@@ -1628,7 +1631,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   'use strict';
   const K = KWPLOG, $ = (id) => document.getElementById(id);
   // this page's own revision, raised with each change to it: CONFIG.build names the profile, not the page
-  const PAGE_REV = '20261221-4';
+  const PAGE_REV = '20261221-5';
   const cp = K.compileProfile(CONFIG.profile);
   const TEXT = { idle: 'HAZIR', setup: 'ADAPTÖR HAZIRLANIYOR', wait: 'KONTAK BEKLENİYOR', rec: 'KAYIT', link: 'BAĞLANTI KOPTU, DENENİYOR' };
   const UUID16 = (n) => '0000' + n + '-0000-1000-8000-00805f9b34fb';
@@ -3835,17 +3838,18 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
    * byte after the format byte, and the adapter's receive filters opened to pass everything (filterCommands), since a
    * reply without addresses in its header has nothing for the default filters to match. needs: the bits of key byte 1
    * that a unit taking that header sets (ISO 14230-2): 1 length in the format byte, 2 a length byte after it, 4 the
-   * header without addresses, 8 target and source addresses. */
+   * header without addresses, 8 target and source addresses. The length byte is tried on a unit that takes the header
+   * without addresses whatever bit 2 says: the one reply a frame without addresses brought on the car came to it. */
   const WAYS = {
     addr: { tr: '', needs: 0x08, set: (A) => ['ATSH81' + A + 'F1'] },
     bare: { tr: 'adressiz başlıkla', needs: 0x05, set: (A) => ['ATSH01' + A + 'F1'] },
     'hand-made': { tr: 'elle kurulmuş adressiz başlıkla', needs: 0x05, made: true, set: () => [] },
-    'length byte': { tr: 'uzunluk baytlı başlıkla', needs: 0x06, set: (A) => ['ATSH00' + A + 'F1'] },
+    'length byte': { tr: 'uzunluk baytlı başlıkla', needs: 0x04, set: (A) => ['ATSH00' + A + 'F1'] },
     '1-byte header, filters off': { tr: 'adressiz başlıkla, süzgeç kapalı', needs: 0x05, open: true,
       set: (A) => ['ATSH01' + A + 'F1'] },
     'hand-made, filters off': { tr: 'elle kurulmuş adressiz başlıkla, süzgeç kapalı', needs: 0x05, made: true, open: true,
       set: () => [] },
-    'length byte, filters off': { tr: 'uzunluk baytlı başlıkla, süzgeç kapalı', needs: 0x06, open: true,
+    'length byte, filters off': { tr: 'uzunluk baytlı başlıkla, süzgeç kapalı', needs: 0x04, open: true,
       set: (A) => ['ATSH00' + A + 'F1'] },
     'addresses, filters off': { tr: 'adresli başlıkla, süzgeç kapalı', needs: 0x08, open: true,
       set: (A) => ['ATSH81' + A + 'F1'] },
@@ -3889,10 +3893,31 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       (u.how === 'fast' || u.how === 'slow') && typeof u.b === 'string' && typeof u.kw === 'string') : [];
   }
 
+  /* What units answered, kept apart from the reports as the units are: per address the requests that got data or a
+   * refusal, one that gave data, the header the unit took and its identity. Without it a reading of the known units
+   * asks everything again once the reports that held the answers are no longer among the newest three. */
+  function seenSaved() {
+    let raw;
+    try {
+      raw = JSON.parse(store.get('seen', '{}'));
+    } catch (error) { return {}; }
+    const out = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [a, s] of Object.entries(raw)) {
+      if (!/^[0-9A-F]{2}$/.test(a) || !s || typeof s.done !== 'string') continue;
+      out[a] = { done: s.done.split(' ').filter((c) => READ_RULE.test(c)),
+        good: typeof s.good === 'string' && READ_RULE.test(s.good) ? s.good : '',
+        header: typeof s.header === 'string' && WAYS[s.header] ? s.header : '',
+        id: typeof s.id === 'string' ? s.id.slice(0, 200) : '' };
+    }
+    return out;
+  }
+
   /* The units scans found, the instrument cluster candidate first and the engine last, and per address what is
    * already known: the requests that got an answer, data or a refusal, one that gave data, the header the unit took and
    * its identity. Units come from the stored reports, their wake-ups and the plans of scans that read known units,
-   * and from the units kept apart; key bytes from whichever has them. */
+   * and from the units kept apart; key bytes from whichever has them. What the reports say about a unit comes first,
+   * the newest report first, then what was kept apart; the two together are kept apart again. */
   function knownUnits() {
     const units = new Map(), seen = new Map();
     const at = (a) => {
@@ -3927,6 +3952,20 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         }
       }
     }
+    for (const [a, s] of Object.entries(seenSaved())) {
+      const known = at(a);
+      for (const command of s.done) known.done.add(command);
+      known.good = known.good || s.good;
+      known.header = known.header || s.header;
+      known.id = known.id || s.id;
+    }
+    const kept = {};
+    for (const a of Array.from(seen.keys()).sort()) {
+      const s = seen.get(a);
+      kept[a] = { done: Array.from(s.done).sort().join(' '), good: s.good, header: s.header, id: s.id };
+    }
+    const keptText = JSON.stringify(kept);
+    if (keptText !== store.get('seen', '')) store.set('seen', keptText);
     for (const u of unitsSaved()) add(u.a, u.how, u.b, u.kw);
     for (const u of units.values()) if (!u.kw && keys.has(hx2(u.a))) u.kw = keys.get(hx2(u.a));
     const list = Array.from(units.values()).sort((x, y) => readRank(x) - readRank(y) || x.a - y.a);
@@ -3995,6 +4034,27 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   const settings = (way, A) => (WAYS[way].open ? scan.open || [] : []).concat(WAYS[way].set(A));
   // whether a unit's key bytes say it takes the header of a way
   const takes = (kw, way) => (keyword(kw) & WAYS[way].needs) === WAYS[way].needs;
+  // a way whose frames carry no addresses
+  const addressless = (way) => !(WAYS[way].needs & 0x08);
+
+  /* A unit still in a session takes a frame without addresses as its own: on the car the engine answered such a frame
+   * meant for 0xC0. So before a unit is asked that way the line is left quiet: the adapter's protocol is closed, which
+   * stops its keep-alives, and six seconds go by, past the five after which a unit that hears nothing ends its session
+   * (P3max, ISO 14230-2). */
+  async function hush(elm, line) {
+    let said = '';
+    try {
+      said = (await elm.exchange('ATPC')).join(' ');
+    } catch (error) {
+      // an adapter that hangs or a dropped link: the wake-up that follows brings it back
+      if (scan.stop || !(error instanceof K.ElmTimeout || error instanceof K.LinkLost)) throw error;
+    }
+    if (said.indexOf('?') >= 0 && !scan.noClose) {
+      scan.noClose = true;
+      line({ k: 'note', x: 'adapter refused ATPC, its keep-alives may go on while the line is left quiet' });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 6000));
+  }
 
   async function wakeFast(elm, a) {
     await elm.exchange('ATSH81' + hx2(a) + 'F1');
@@ -4139,6 +4199,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       unit.note = 'hepsi önceki taramalarda okunmuştu';
       return;
     }
+    if (addressless(unit.way)) await hush(elm, line);
     let quiet = 0, cannot = false;
     // the unit's way, after a wake-up; false when the adapter refuses its header, which leaves the 3-byte one
     const prepare = async () => {
@@ -4268,15 +4329,16 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
    * Filters opened for a trial go back to their defaults before one that wants them as they are, and at the end. */
   async function probeUnit(elm, line, hit, unit, hits) {
     const A = unit.a, checked = {};
-    let works = '', opened = false, known = null;
+    let works = '', opened = false, known = null, garbled = false;
     const shut = async () => {
       if (!opened) return;
       opened = false;
       await closeFilters(elm, line);
     };
-    // one way with one unit: woken, set up, asked
+    // one way with one unit: the line left quiet if the way has no addresses, the unit woken, set up, asked
     const attempt = async (target, a, way, command) => {
       if (!WAYS[way].open) await shut();
+      if (addressless(way)) await hush(elm, line);
       const woke = await target.wake();
       if (!woke.up) return { err: 'no wake-up: ' + woke.r };
       const set = [];
@@ -4295,6 +4357,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         if (scan.stop) return;
         const result = await attempt(hit, A, way, '1A80');
         line(Object.assign({ k: 'trial', a: A, v: way }, result));
+        if (/DATA ERROR/.test(result.err || '')) garbled = true;
         if (heard(result)) {
           works = way;
           break;
@@ -4305,7 +4368,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       const other = known && hits.find((h) => hx2(h.a) === known.a);
       if (other) {
         const short = known.a === '11' ? '21A1' : known.good;
-        const controls = [['bare', short], ['hand-made', short], ['addresses, filters off', known.good],
+        const controls = [['bare', short], ['hand-made', short], ['length byte', short], ['addresses, filters off', known.good],
           ['1-byte header, filters off', short]].filter(([way]) => can(known.kw, way));
         for (const [way, command] of controls) {
           if (scan.stop) return;
@@ -4332,15 +4395,17 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       return;
     }
     const k = known ? '0x' + known.a : '', why = [];
-    if (checked.bare || checked['1-byte header, filters off']) {
-      why.push(k + ' adressiz başlıkla cevap verdi' + (checked.bare ? '' : ', süzgeç kapalıyken') +
-        ': adaptör bu başlığı taşıyor, susan modülün kendisi');
-    } else if (checked['hand-made']) {
-      why.push('elle kurulmuş adressiz başlığa ' + k + ' cevap verdi, 0x' + A + ' vermedi: susan modülün kendisi');
-    } else if (checked.bare === false && checked['hand-made'] === false) {
-      why.push(k + ' de adressiz başlığa cevap vermedi: bu adaptör o başlığı göndermiyor ya da cevabını geçirmiyor, 0x' + A +
-        ' bu adaptörle okunamıyor');
+    const SHORT = { bare: 'tek baytlık', 'hand-made': 'elle kurulmuş', 'length byte': 'uzunluk baytlı',
+      '1-byte header, filters off': 'tek baytlık, süzgeç kapalı' };
+    const asked = Object.keys(SHORT).filter((way) => way in checked), carried = asked.filter((way) => checked[way]);
+    if (carried.length) {
+      why.push(k + ' adressiz başlığa cevap verdi (' + carried.map((way) => SHORT[way]).join('; ') +
+        '): adaptör bu başlığı taşıyor, susan modülün kendisi');
+    } else if (asked.length) {
+      why.push(k + ' de adressiz başlıkların hiçbirine cevap vermedi (' + asked.map((way) => SHORT[way]).join('; ') +
+        '): bu adaptör o başlıkları göndermiyor ya da cevaplarını geçirmiyor, 0x' + A + ' bu adaptörle okunamıyor');
     }
+    if (garbled) why.push('bir denemede bozuk bir cevap geldi (DATA ERROR)');
     if (checked['addresses, filters off'] === false) {
       why.push('süzgeç kapalıyken ' + k + ' de cevap vermedi, süzgeçli denemeler bir şey söylemiyor');
     }
@@ -4656,6 +4721,31 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   drawScan();
   setState('idle');
   tail('kwplog sayfa ' + PAGE_REV + ' · profil ' + CONFIG.build + ' · ' + CONFIG.profile.id + ' rev ' + CONFIG.profile.rev);
+
+  /* A newer page on the site. The page asks the site for itself, past every cache, when it opens, when it comes back
+   * into view and every half hour, and when the revision there is not this one says so under the header. It reloads
+   * only when that is tapped, and not while a recording or a scan runs, which a reload would end. */
+  let newerAt = 0;
+  function checkNewer() {
+    if (!/^https?:$/.test(location.protocol) || Date.now() - newerAt < 60e3) return;
+    newerAt = Date.now();
+    fetch(location.pathname + '?rev=' + Date.now(), { cache: 'no-store' })
+      .then((response) => (response.ok ? response.text() : ''))
+      .then((text) => {
+        const m = /const PAGE_REV = '([0-9-]{6,20})'/.exec(text);
+        if (!m || m[1] === PAGE_REV) return;
+        $('newer').textContent = 'Sayfanın yeni sürümü var (' + m[1] + ') · yenilemek için dokun';
+        $('newer').hidden = false;
+      })
+      .catch(() => {});
+  }
+  $('newer').onclick = () => {
+    if (recorder || scan) flash(recorder ? 'Önce kaydı DURDUR ile bitir' : 'Önce taramayı bitir', true);
+    else location.reload();
+  };
+  setTimeout(checkNewer, 3000);
+  setInterval(checkNewer, 30 * 60e3);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkNewer(); });
   openDb().then(async () => {
     const metas = Array.from(sessions.values()).sort((a, b) => (a.sid < b.sid ? -1 : 1));
     let changed = false;
