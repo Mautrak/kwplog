@@ -1628,7 +1628,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   'use strict';
   const K = KWPLOG, $ = (id) => document.getElementById(id);
   // this page's own revision, raised with each change to it: CONFIG.build names the profile, not the page
-  const PAGE_REV = '20261221-3';
+  const PAGE_REV = '20261221-4';
   const cp = K.compileProfile(CONFIG.profile);
   const TEXT = { idle: 'HAZIR', setup: 'ADAPTÖR HAZIRLANIYOR', wait: 'KONTAK BEKLENİYOR', rec: 'KAYIT', link: 'BAĞLANTI KOPTU, DENENİYOR' };
   const UUID16 = (n) => '0000' + n + '-0000-1000-8000-00805f9b34fb';
@@ -3829,20 +3829,30 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     Array.from({ length: 256 }, (_, i) => '21' + hx2(i)));
   const READ_RULE = /^(18|1A|21)[0-9A-F]{2,10}$/;   // the core's Kwp.read rule, for replies its parser does not take
   /* How a request is put to a unit: the adapter settings applied after each wake-up, which leaves the 3-byte header with
-   * addresses set. "bare" is the 1-byte header, the format byte alone with the length in it. The rest are the trials for
-   * a unit that answers neither: a length byte after the format byte, and the adapter's receive filters cleared to pass
-   * everything (STFCA, STFAP), since a reply without addresses in its header has nothing for the default filters to
-   * match. */
-  const OPEN = ['STFCA', 'STFAP 00, 00'];
+   * addresses set. "bare" is the 1-byte header, the format byte alone with the length in it, as an STN sends it when the
+   * format byte says no addresses. "hand-made" is that same frame for an adapter that sends the three header bytes it is
+   * given whatever the format byte says (readMade). The rest are the trials for a unit that answers neither: a length
+   * byte after the format byte, and the adapter's receive filters opened to pass everything (filterCommands), since a
+   * reply without addresses in its header has nothing for the default filters to match. needs: the bits of key byte 1
+   * that a unit taking that header sets (ISO 14230-2): 1 length in the format byte, 2 a length byte after it, 4 the
+   * header without addresses, 8 target and source addresses. */
   const WAYS = {
-    addr: { tr: '', set: (A) => ['ATSH81' + A + 'F1'] },
-    bare: { tr: 'adressiz başlıkla', set: (A) => ['ATSH01' + A + 'F1'] },
-    'length byte': { tr: 'uzunluk baytlı başlıkla', set: (A) => ['ATSH00' + A + 'F1'] },
-    '1-byte header, filters off': { tr: 'adressiz başlıkla, süzgeç kapalı', set: (A) => OPEN.concat(['ATSH01' + A + 'F1']) },
-    'length byte, filters off': { tr: 'uzunluk baytlı başlıkla, süzgeç kapalı', set: (A) => OPEN.concat(['ATSH00' + A + 'F1']) },
-    'addresses, filters off': { tr: 'adresli başlıkla, süzgeç kapalı', set: (A) => OPEN.concat(['ATSH81' + A + 'F1']) },
+    addr: { tr: '', needs: 0x08, set: (A) => ['ATSH81' + A + 'F1'] },
+    bare: { tr: 'adressiz başlıkla', needs: 0x05, set: (A) => ['ATSH01' + A + 'F1'] },
+    'hand-made': { tr: 'elle kurulmuş adressiz başlıkla', needs: 0x05, made: true, set: () => [] },
+    'length byte': { tr: 'uzunluk baytlı başlıkla', needs: 0x06, set: (A) => ['ATSH00' + A + 'F1'] },
+    '1-byte header, filters off': { tr: 'adressiz başlıkla, süzgeç kapalı', needs: 0x05, open: true,
+      set: (A) => ['ATSH01' + A + 'F1'] },
+    'hand-made, filters off': { tr: 'elle kurulmuş adressiz başlıkla, süzgeç kapalı', needs: 0x05, made: true, open: true,
+      set: () => [] },
+    'length byte, filters off': { tr: 'uzunluk baytlı başlıkla, süzgeç kapalı', needs: 0x06, open: true,
+      set: (A) => ['ATSH00' + A + 'F1'] },
+    'addresses, filters off': { tr: 'adresli başlıkla, süzgeç kapalı', needs: 0x08, open: true,
+      set: (A) => ['ATSH81' + A + 'F1'] },
   };
-  const TRIALS = ['length byte', '1-byte header, filters off', 'length byte, filters off', 'addresses, filters off'];
+  // those with the filters as they are first: filters once opened stay open until a trial wants them as they are
+  const TRIALS = ['hand-made', 'length byte', '1-byte header, filters off', 'hand-made, filters off',
+    'length byte, filters off', 'addresses, filters off'];
   let scan = null;
 
   class GiveUp extends Error {}
@@ -3947,10 +3957,11 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     return frame.length >= at + length + 1 ? frame.subarray(at, at + length) : null;
   }
 
-  /* A read sent with the 1-byte header, for units whose key bytes say they take no addresses in the header. */
-  async function readBare(elm, command, timeout) {
+  /* A read sent with the 1-byte header, for units whose key bytes say they take no addresses in the header. sent: what
+   * goes to the adapter, when that is not the request itself (readMade). */
+  async function readBare(elm, command, timeout, sent) {
     if (!READ_RULE.test(command)) throw new Error('refused, not a read service: ' + command);
-    const service = parseInt(command.slice(0, 2), 16), lines = await elm.exchange(command, timeout), msgs = [];
+    const service = parseInt(command.slice(0, 2), 16), lines = await elm.exchange(sent || command, timeout), msgs = [];
     for (const text of lines) {
       const compact = text.replace(/\s+/g, '').toUpperCase();
       if (!/^[0-9A-F]+$/.test(compact) || compact.length % 2 || compact.length < 4) continue;
@@ -3962,6 +3973,28 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     const refusal = msgs.find((p) => p[0] === 0x7f && p[1] === service);
     return { err: refusal ? 'negative ' + K.hex(refusal.subarray(2, 3)) : lines.join('; ') || 'no reply' };
   }
+
+  /* The 1-byte header made by hand, for an adapter that sends the three header bytes it is given whatever the format
+   * byte says. Its header is the format byte with the length of the request and the request's first two bytes, its
+   * data the rest of the request, the checksum the unit wants and a filler byte. The adapter puts the count of its data
+   * bytes in the format byte, the same length, and its own checksum after the filler: the unit reads the request whole
+   * with its checksum, then two bytes of a frame that never ends, which it lets go. An adapter that sends the format
+   * byte alone, as an STN does, sends the checksum where the service goes: 9C for 1A80, C4 for 21A1, the reads the
+   * trials make this way, numbers no unit takes as a request. Read services only. */
+  async function readMade(elm, command, timeout) {
+    if (!READ_RULE.test(command)) throw new Error('refused, not a read service: ' + command);
+    const bytes = K.unhex(command), sum = bytes.reduce((total, b) => total + b, bytes.length) & 0xff;
+    const head = 'ATSH' + hx2(bytes.length) + command.slice(0, 4);
+    if ((await elm.exchange(head)).join(' ').indexOf('?') >= 0) return { err: 'adapter refused ' + head };
+    return readBare(elm, command, timeout, command.slice(4) + hx2(sum) + '00');
+  }
+
+  // a read put the way of a unit that does not take the 3-byte header
+  const ask = (elm, way, command, timeout) => (WAYS[way].made ? readMade : readBare)(elm, command, timeout);
+  // what the adapter is told for a way: the commands that open its filters, when the way wants them open, then the header
+  const settings = (way, A) => (WAYS[way].open ? scan.open || [] : []).concat(WAYS[way].set(A));
+  // whether a unit's key bytes say it takes the header of a way
+  const takes = (kw, way) => (keyword(kw) & WAYS[way].needs) === WAYS[way].needs;
 
   async function wakeFast(elm, a) {
     await elm.exchange('ATSH81' + hx2(a) + 'F1');
@@ -4055,6 +4088,28 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     for (const command of ['ATAR', 'STFA']) line({ k: 'at', c: command, r: (await elm.exchange(command)).join(' ') });
   }
 
+  /* The commands that open the adapter's receive filters to everything, found once a scan. STN firmware has called them
+   * STFAC (clear all filters) and STFPA (add a pass filter; pattern and mask 00 pass every message) since 2012; STFCA
+   * and STFAP are the names before that, which a vLinker refused. The first of each that the adapter takes, and none
+   * when it takes no pass filter, as then nothing opens. The filters go back to their defaults straight after. */
+  async function filterCommands(elm, line) {
+    const tried = [], open = [];
+    for (const group of [['STFAC', 'STFCA'], ['STFPA 00, 00', 'STFPA00,00', 'STFAP 00, 00', 'STFAP00,00']]) {
+      for (const command of group) {
+        const r = (await elm.exchange(command)).join(' ');
+        tried.push(command + ' ' + r);
+        if (r.indexOf('?') < 0) {
+          open.push(command);
+          break;
+        }
+      }
+    }
+    if (!open.some((command) => /^STF(PA|AP)/.test(command))) open.length = 0;
+    line({ k: 'filters', tried, open: open.join(', ') || 'none' });
+    await closeFilters(elm, line);
+    return open;
+  }
+
   /* Every read service a unit answers. A unit that ignores what it does not have looks like one that dropped the
    * session, so after eight silent reads the first read that worked is asked again, and only if that fails too is the
    * unit woken up again. The way of asking is the one an earlier scan saw the unit answer, else the header its key bytes
@@ -4066,10 +4121,12 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       note: '' };
     scan.found.push(unit);
     drawScan();
+    const open = !!WAYS[unit.way].open;
     try {
+      if (open && !scan.open) scan.open = await filterCommands(elm, line);
       await readInto(elm, line, hit, unit, from, span);
     } finally {
-      if (/filters off/.test(unit.way) && !scan.stop) await closeFilters(elm, line).catch(() => {});
+      if (open && !scan.stop) await closeFilters(elm, line).catch(() => {});
     }
     return unit;
   }
@@ -4085,7 +4142,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     let quiet = 0, cannot = false;
     // the unit's way, after a wake-up; false when the adapter refuses its header, which leaves the 3-byte one
     const prepare = async () => {
-      for (const command of WAYS[unit.way].set(A)) {
+      for (const command of settings(unit.way, A)) {
         if ((await elm.exchange(command)).join(' ').indexOf('?') < 0) continue;
         line({ k: 'note', a: A, x: 'adapter refused ' + command });
         if (!/^ATSH/.test(command) || unit.way === 'addr') continue;
@@ -4120,7 +4177,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     const read = async (command, check) => {
       let answer;
       try {
-        answer = unit.way === 'addr' ? await kwp.read(command, 4000) : await readBare(elm, command, 4000);
+        answer = unit.way === 'addr' ? await kwp.read(command, 4000) : await ask(elm, unit.way, command, 4000);
       } catch (error) {
         if (error instanceof K.ElmTimeout) answer = { err: 'adapter timeout', hang: true };
         else if (error instanceof K.LinkLost && !scan.stop) answer = { err: 'link lost', lost: true };
@@ -4204,50 +4261,67 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     }
   }
 
-  /* A KWP2000 unit that woke up but answered no read request with either header. Each trial wakes it again, sets the
-   * adapter up its own way and asks for the identification; the first that brings an answer reads the unit. If none
-   * does, the open filters are tried on a unit that answers, to tell a unit that keeps quiet from an adapter that drops
-   * everything with its filters cleared. The filters go back to their defaults at the end. */
+  /* A KWP2000 unit that woke up but answered no read request with either header. Each trial its key bytes allow wakes
+   * it again, sets the adapter up its own way and asks for the identification; the first that brings an answer reads
+   * the unit. If none does, the same ways go to a unit that answers, the engine first, asked for its run counter, a reply
+   * short enough for the 1-byte header: that tells a unit that keeps quiet from an adapter that cannot ask that way.
+   * Filters opened for a trial go back to their defaults before one that wants them as they are, and at the end. */
   async function probeUnit(elm, line, hit, unit, hits) {
-    const A = unit.a;
-    let works = '', control = null;
+    const A = unit.a, checked = {};
+    let works = '', opened = false, known = null;
+    const shut = async () => {
+      if (!opened) return;
+      opened = false;
+      await closeFilters(elm, line);
+    };
+    // one way with one unit: woken, set up, asked
+    const attempt = async (target, a, way, command) => {
+      if (!WAYS[way].open) await shut();
+      const woke = await target.wake();
+      if (!woke.up) return { err: 'no wake-up: ' + woke.r };
+      const set = [];
+      opened = opened || !!WAYS[way].open;
+      for (const c of settings(way, a)) set.push(c + ' ' + (await elm.exchange(c)).join(' '));
+      const answer = await ask(elm, way, command, 4000);
+      return Object.assign({ set }, answer.p ? { d: K.hex(answer.p) } : { err: answer.err });
+    };
+    // data, or a refusal of that very request: either way the request got there and the reply came back
+    const heard = (result) => !!result.d || /^negative/.test(result.err || '');
+    const can = (kw, way) => takes(kw, way) && (!WAYS[way].open || scan.open.length > 0);
     scanProgress(1, '0x' + A + ': başka başlık ve süzgeç denemeleri');
     try {
-      for (const way of TRIALS) {
+      if (!scan.open) scan.open = await filterCommands(elm, line);
+      for (const way of TRIALS.filter((way) => can(unit.kw, way))) {
         if (scan.stop) return;
-        const woke = await hit.wake();
-        if (!woke.up) {
-          line({ k: 'trial', a: A, v: way, err: 'no wake-up: ' + woke.r });
-          continue;
-        }
-        const set = [];
-        for (const command of WAYS[way].set(A)) set.push(command + ' ' + (await elm.exchange(command)).join(' '));
-        const answer = await readBare(elm, '1A80', 4000);
-        line(Object.assign({ k: 'trial', a: A, v: way, set }, answer.p ? { d: K.hex(answer.p) } : { err: answer.err }));
-        if (answer.p) {
+        const result = await attempt(hit, A, way, '1A80');
+        line(Object.assign({ k: 'trial', a: A, v: way }, result));
+        if (heard(result)) {
           works = way;
           break;
         }
       }
-      const known = scan.found.filter((u) => u.a !== A && u.good && u.way === 'addr').sort((x, y) => (y.a === '11') - (x.a === '11'))[0];
-      const other = !works && known && hits.find((h) => hx2(h.a) === known.a);
-      if (other && !scan.stop) {
-        const woke = await other.wake();
-        if (woke.up) {
-          for (const command of OPEN) await elm.exchange(command);
-          const answer = await readBare(elm, known.good, 4000);
-          control = { a: known.a, ok: !!answer.p };
-          line(Object.assign({ k: 'control', a: known.a, v: 'addresses, filters off', c: known.good },
-            answer.p ? { d: K.hex(answer.p) } : { err: answer.err }));
+      known = works ? null : scan.found.filter((u) => u.a !== A && u.good && u.way === 'addr')
+        .sort((x, y) => (y.a === '11') - (x.a === '11'))[0] || null;
+      const other = known && hits.find((h) => hx2(h.a) === known.a);
+      if (other) {
+        const short = known.a === '11' ? '21A1' : known.good;
+        const controls = [['bare', short], ['hand-made', short], ['addresses, filters off', known.good],
+          ['1-byte header, filters off', short]].filter(([way]) => can(known.kw, way));
+        for (const [way, command] of controls) {
+          if (scan.stop) return;
+          const result = await attempt(other, known.a, way, command);
+          checked[way] = heard(result);
+          line(Object.assign({ k: 'control', a: known.a, v: way, c: command }, result));
         }
       }
     } catch (error) {
       if (scan.stop || !(error instanceof K.ElmTimeout || error instanceof K.LinkLost)) throw error;
       line({ k: 'note', a: A, x: 'adapter timeout or dropped link during the trials' });
       await recover(elm, line);
+      opened = true;   // whatever was set goes back to the defaults
     }
     if (scan.stop) return;
-    await closeFilters(elm, line);
+    await shut();
     if (works) {
       const at = scan.found.indexOf(unit);
       scan.found.splice(at, 1);
@@ -4257,8 +4331,21 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       scan.found.splice(at, 0, again);   // back in its place in the list
       return;
     }
-    unit.note = 'uyandı ama hiçbir başlık ve süzgeç ayarıyla okuma isteklerine cevap vermedi' + (control && !control.ok ?
-      '; süzgeç kapalıyken 0x' + control.a + ' de cevap vermedi, bu denemeler bir şey söylemiyor' : '');
+    const k = known ? '0x' + known.a : '', why = [];
+    if (checked.bare || checked['1-byte header, filters off']) {
+      why.push(k + ' adressiz başlıkla cevap verdi' + (checked.bare ? '' : ', süzgeç kapalıyken') +
+        ': adaptör bu başlığı taşıyor, susan modülün kendisi');
+    } else if (checked['hand-made']) {
+      why.push('elle kurulmuş adressiz başlığa ' + k + ' cevap verdi, 0x' + A + ' vermedi: susan modülün kendisi');
+    } else if (checked.bare === false && checked['hand-made'] === false) {
+      why.push(k + ' de adressiz başlığa cevap vermedi: bu adaptör o başlığı göndermiyor ya da cevabını geçirmiyor, 0x' + A +
+        ' bu adaptörle okunamıyor');
+    }
+    if (checked['addresses, filters off'] === false) {
+      why.push('süzgeç kapalıyken ' + k + ' de cevap vermedi, süzgeçli denemeler bir şey söylemiyor');
+    }
+    if (scan.open && !scan.open.length) why.push('adaptör süzgeç komutlarını tanımıyor');
+    unit.note = ['uyandı ama hiçbir denemede okuma isteklerine cevap vermedi'].concat(why).join('; ');
   }
 
   async function readAll(elm, line, hits, from) {
