@@ -158,7 +158,7 @@
   .scanmod { margin-top: 8px; }
   #scanKnown { width: 100%; }
   label { display: block; margin: 10px 0; }
-  input[type=text], input[type=number] { display: block; width: 100%; font: inherit; color: var(--fg); background: #0f1319;
+  input[type=text], input[type=number], select { display: block; width: 100%; font: inherit; color: var(--fg); background: #0f1319;
     border: 1px solid var(--line); border-radius: 8px; padding: 9px; margin-top: 4px; }
   input[type=checkbox] { width: 18px; height: 18px; vertical-align: -3px; margin-right: 6px; }
   #tail { color: var(--dim); font: 12px/1.35 var(--mono); white-space: pre-wrap; word-break: break-all; }
@@ -190,6 +190,8 @@
   <div class="meter" id="fMeter" hidden><i></i></div>
   <div class="note" id="fNote"></div>
   <div id="fWarn"></div>
+  <div class="tiles" id="fMoney" hidden></div>
+  <div class="note" id="fPrice"></div>
   <div class="note" id="fLampNote"></div>
   <div class="fl"><span class="note" id="fLast"></span><button class="small" id="fUndo" hidden>GERİ AL</button></div>
   <div class="grid3"><button id="fFull">DEPO DOLDU</button><button id="fAdd">YAKIT ALDIM</button><button id="fGauge">GÖSTERGE</button></div>
@@ -214,6 +216,10 @@
   <label><input type="checkbox" id="optAll"> listede tüm Bluetooth cihazlarını göster</label>
   <label><input type="checkbox" id="optGps"> konum ve hız da kaydedilsin</label>
   <label>depo hacmi, litre<input type="number" id="optCap" inputmode="decimal" min="10" max="150" step="1"></label>
+  <label>motorin fiyatı: Kiev bölgesi, istasyon ağı<select id="optNet"><option value="avg">Kiev bölgesi ortalaması</option></select></label>
+  <label>motorin fiyatı elle, ₴/L (boşsa otomatik)<input type="text" id="optPrice" inputmode="decimal" autocomplete="off" placeholder="otomatik"></label>
+  <p class="note">Otomatik fiyat minfin.com.ua’nın Kiev bölgesi motorin (ДП) fiyatı; github.com/kyrilldodulak/fuel-tracker günde iki kez
+    toplar, hafta sonu yeni veri olmaz. Her yolculuk kendi gününün fiyatıyla hesaplanır; elle girilen fiyat hepsinin yerine geçer.</p>
   <label>özel BLE düzeni: servis,bildirim,yazma (boşsa bilinenler denenir)<input type="text" id="optLayout" placeholder="fff0,fff1,fff2" autocapitalize="off" autocorrect="off"></label>
   <label>canlı aktarım adresi (https, boşsa kapalı)<input type="text" id="optSink" placeholder="https://..." autocapitalize="off" autocorrect="off"></label>
   <button id="demo">DENEME MODU (arabasız)</button>
@@ -2502,6 +2508,12 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     return text;
   }
 
+  /* " (≈ N ₴/100 km)" beside a consumption figure, or nothing without a price. */
+  function per100(l100, ms) {
+    const cost = costOf(l100, ms === undefined ? Date.now() : ms);
+    return ok(cost) ? ' (≈ ' + money(cost) + ' ₴/100 km)' : '';
+  }
+
   function drawFuel() {
     const st = fuelNow(), meter = $('fMeter'), warn = $('fWarn');
     warn.textContent = '';
@@ -2516,7 +2528,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       $('fLevel').textContent = 'depo durumu bilinmiyor';
       meter.hidden = true;
       $('fNote').textContent = 'Depoyu doldurunca DEPO DOLDU, dolu değilse GÖSTERGE ile seviyeyi gir.' +
-        (st.l100 !== null ? ' Ortalama tüketim ' + fmt(st.l100, 1) + ' L/100 km.' : '');
+        (st.l100 !== null ? ' Ortalama tüketim ' + fmt(st.l100, 1) + ' L/100 km' + per100(st.l100) + '.' : '');
     } else {
       // flashing: the tank is nearly empty, and a range figure would only invite driving on
       const blink = st.lamp && st.lamp.stage === 2;
@@ -2528,7 +2540,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       meter.className = 'meter' + (level ? ' ' + level : '');
       meter.firstChild.style.width = (st.level / st.cap) * 100 + '%';
       $('fNote').textContent = (st.l100 === null ? 'tüketim henüz ölçülmedi, ' + fmt(DEFAULT_L100, 1) + ' L/100 km varsayıldı'
-        : 'ortalama ' + fmt(st.l100, 1) + ' L/100 km, son ' + fmt(st.basisKm) + ' km') +
+        : 'ortalama ' + fmt(st.l100, 1) + ' L/100 km' + per100(st.l100) + ', son ' + fmt(st.basisKm) + ' km') +
         (st.cal ? ' · düzeltme ×' + fmt(st.factor, 2) : ' · enjeksiyon miktarından tahmin') +
         (st.anchor.k === 'lamp' ? ' · yakıt ışığına göre' + (lampLearned(st.anchor.stage) ? '' : ', tahmini') : '');
       if (!st.lamp) {
@@ -2540,6 +2552,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         warn.appendChild(mark('warning', '▲', 'kayıtsız motor çalışması ' + Math.round(st.unrec) + ' dk, ≈' + fmt(st.unrecL, 1) + ' L düşüldü'));
       }
     }
+    drawPrice(st);
     $('fLampNote').textContent = lampNote(st);
     const last = lastFuelEvent();
     $('fLast').textContent = last ? 'son: ' + fuelWord(last) + ' · ' + day(last.at) + ' ' + clock(last.at) : '';
@@ -2608,6 +2621,282 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     for (const [stage, value] of last.taught || []) drop(fuelData.lamp[stage], value);
     saveFuel();
     draw();
+  };
+
+  // ---------------------------------------------------------------- fuel price: what the litres cost
+
+  /* Diesel (ДП) in Kyiv region, from minfin.com.ua's daily figures (the A-95 consultancy's survey) as
+   * github.com/kyrilldodulak/fuel-tracker collects them twice a day: the region's average and each station network's
+   * price, on weekdays. A drive is priced at its own day's figure, on a weekend the last one before it; a price typed
+   * into the settings overrides both. */
+  const PRICE_SRC = 'https://raw.githubusercontent.com/kyrilldodulak/fuel-tracker/main/data/';
+  const PRICE_EVERY = 6 * 3600e3;   // the dataset changes twice a day
+  const PRICE_RETRY = 10 * 60e3;    // after a failed fetch: no signal in a car park
+  const PRICE_DAYS = 400;
+  const PRICE_OK = (v) => ok(v) && v >= 10 && v <= 500;
+  const isDay = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+  const isNet = (v) => typeof v === 'string' && /^[a-z][a-z0-9_]{0,39}$/.test(v);
+  const NET_NAMES = { amic: 'AMIC', avantazh_7: 'Avantazh 7', bars: 'BARS', brsmnafta: 'BRSM-Nafta', bvs: 'BVS', euro5: 'Euro5',
+    grand_petrol: 'Grand Petrol', klo: 'KLO', mango: 'Mango', market: 'Market', marshal: 'Marshal', okko: 'OKKO',
+    parallel: 'Parallel', socar: 'SOCAR', ukrnafta: 'Ukrnafta', upg: 'UPG', vst: 'VST', wog: 'WOG' };
+  const netName = (net) => (net === 'avg' ? 'Kiev bölgesi ortalaması' : net === 'manual' ? 'elle girildi' : NET_NAMES[net] || net);
+  const isoDay = (ms) => {
+    const d = new Date(ms);
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  };
+  const dayOf = (iso) => Date.parse(iso + 'T12:00:00');
+  /* Money: whole hryvnias, tenths below ten. */
+  const money = (v) => (ok(v) ? fmt(v, v !== 0 && Math.abs(v) < 10 ? 1 : 0) : '–');
+  let priceData = loadPrice(), priceBusy = null, netRows = null, leaving = false;
+  // a fetch cut short by a reload is no failure to remember
+  window.addEventListener('pagehide', () => { leaving = true; });
+  window.addEventListener('pageshow', () => { leaving = false; });
+
+  function priceSeries(value) {
+    const out = {};
+    if (value && typeof value === 'object') {
+      for (const date of Object.keys(value)) if (isDay(date) && PRICE_OK(value[date])) out[date] = value[date];
+    }
+    return out;
+  }
+
+  function loadPrice() {
+    let data = null;
+    try {
+      data = JSON.parse(store.get('price', 'null'));
+    } catch (error) { data = null; }
+    data = data && typeof data === 'object' ? data : {};
+    const latest = {};
+    if (data.latest && typeof data.latest === 'object') {
+      for (const net of Object.keys(data.latest)) {
+        const row = data.latest[net];
+        if (isNet(net) && Array.isArray(row) && isDay(row[0]) && PRICE_OK(row[1])) latest[net] = [row[0], row[1]];
+      }
+    }
+    return indexPrice({ net: isNet(data.net) ? data.net : 'avg', manual: PRICE_OK(data.manual) ? data.manual : null,
+      avg: priceSeries(data.avg), own: priceSeries(data.own), ownNet: isNet(data.ownNet) ? data.ownNet : null, latest,
+      at: ok(data.at) ? data.at : 0, tried: 0, err: typeof data.err === 'string' ? data.err : null });
+  }
+
+  /* The sorted days of each series, kept beside it for the lookups. */
+  function indexPrice(p) {
+    p.avgDays = Object.keys(p.avg).sort();
+    p.ownDays = Object.keys(p.own).sort();
+    return p;
+  }
+
+  function savePrice() {
+    const p = priceData;
+    store.set('price', JSON.stringify({ net: p.net, manual: p.manual, avg: p.avg, own: p.own, ownNet: p.ownNet, latest: p.latest,
+      at: p.at, err: p.err }));
+  }
+
+  /* The last price on or before a day, from a series and its sorted days; null before the first. */
+  function seriesAt(series, days, date) {
+    let lo = 0, hi = days.length - 1, found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (days[mid] <= date) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found < 0 ? null : { v: series[days[found]], date: days[found] };
+  }
+
+  /* Diesel's price per litre at a moment: typed by hand, else the chosen network's, else the region's average, as of
+   * that day; before the average's first day its first figure. Null until a price has been fetched or typed. */
+  function priceOn(ms) {
+    const p = priceData;
+    if (p.manual) return { v: p.manual, src: 'manual', date: null };
+    const date = isoDay(ms);
+    if (p.net !== 'avg' && p.ownNet === p.net) {
+      const hit = seriesAt(p.own, p.ownDays, date);
+      if (hit) return { v: hit.v, src: p.net, date: hit.date };
+    }
+    const hit = seriesAt(p.avg, p.avgDays, date) || (p.avgDays.length ? { v: p.avg[p.avgDays[0]], date: p.avgDays[0] } : null);
+    return hit ? { v: hit.v, src: 'avg', date: hit.date } : null;
+  }
+
+  /* What litres burnt at a moment cost; NaN without a price. */
+  function costOf(litres, ms) {
+    const price = priceOn(ms);
+    return price && ok(litres) ? litres * price.v : NaN;
+  }
+
+  function mergeSeries(old, fresh) {
+    const out = Object.assign({}, old, fresh), cut = isoDay(Date.now() - PRICE_DAYS * 864e5);
+    for (const date of Object.keys(out)) if (date < cut) delete out[date];
+    return out;
+  }
+
+  /* The chosen network's series, and every network's latest price, from networks.json's Kyiv rows. */
+  function takeNets(rows) {
+    const p = priceData, latest = {}, own = {};
+    for (const date of Object.keys(rows).sort()) {
+      if (!isDay(date) || !rows[date] || typeof rows[date] !== 'object') continue;
+      for (const net of Object.keys(rows[date])) {
+        const row = rows[date][net], v = row && row.dt;
+        if (!isNet(net) || net === 'avg' || net === 'manual' || !PRICE_OK(v)) continue;
+        latest[net] = [date, v];
+        if (net === p.net) own[date] = v;
+      }
+    }
+    p.latest = latest;
+    if (p.net !== 'avg') {
+      p.own = mergeSeries(p.ownNet === p.net ? p.own : {}, own);
+      p.ownNet = p.net;
+    }
+    indexPrice(p);
+  }
+
+  async function getJson(name) {
+    const stop = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = stop ? setTimeout(() => stop.abort(), 20000) : 0;
+    try {
+      const response = await fetch(PRICE_SRC + name, { cache: 'no-cache', signal: stop ? stop.signal : undefined });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      return await response.json();
+    } catch (error) {
+      throw new Error(error && error.name === 'AbortError' ? 'cevap gelmedi' : error instanceof TypeError ? 'bağlantı yok'
+        : error instanceof SyntaxError ? 'bozuk veri' : (error && error.message) || String(error));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /* The prices again, at most every six hours (ten minutes after a failure) unless forced. The time of the last
+   * attempt is this page's own, so a page opened again tries at once. */
+  function refreshPrice(force) {
+    const p = priceData, now = Date.now();
+    if (priceBusy) return priceBusy;
+    if (!force && (now - p.at < PRICE_EVERY || now - p.tried < PRICE_RETRY)) return Promise.resolve(false);
+    p.tried = now;
+    priceBusy = (async () => {
+      const [avg, nets] = await Promise.all([getJson('averages.json').catch((error) => error),
+        getJson('networks.json').catch((error) => error)]);
+      if (leaving) return false;
+      const fails = [];
+      if (avg instanceof Error) fails.push(avg.message);
+      else {
+        const fresh = {};
+        const rows = avg && avg.kyiv && typeof avg.kyiv === 'object' ? avg.kyiv : {};
+        for (const date of Object.keys(rows)) if (rows[date] && typeof rows[date] === 'object') fresh[date] = rows[date].dt;
+        const series = priceSeries(fresh);
+        if (Object.keys(series).length) p.avg = mergeSeries(p.avg, series);
+        else fails.push('Kiev verisi yok');
+      }
+      if (nets instanceof Error) fails.push(nets.message);
+      else if (nets && nets.kyiv && typeof nets.kyiv === 'object') {
+        netRows = nets.kyiv;
+        takeNets(netRows);
+      } else fails.push('istasyon verisi yok');
+      indexPrice(p);
+      if (!(avg instanceof Error) && p.avgDays.length) p.at = Date.now();
+      p.err = fails.length ? Array.from(new Set(fails)).join(', ') : null;
+      savePrice();
+      return true;
+    })().finally(() => { priceBusy = null; }).then((done) => {
+      // drawn once no longer busy, so a failure shows as one
+      if (done) {
+        fillNets();
+        draw();
+        drawLast();
+        refreshList();
+      }
+      return done;
+    });
+    return priceBusy;
+  }
+
+  /* The settings' network list, each with its latest price, the average first. */
+  function fillNets() {
+    const p = priceData, box = $('optNet'), avg = p.avgDays.length ? p.avg[p.avgDays[p.avgDays.length - 1]] : null;
+    const nets = Object.keys(p.latest).sort((a, b) => netName(a).localeCompare(netName(b), 'tr'));
+    if (p.net !== 'avg' && !nets.includes(p.net)) nets.push(p.net);
+    box.textContent = '';
+    box.appendChild(el('option', '', netName('avg') + (avg !== null ? ' · ' + fmt(avg, 2) + ' ₴' : ''))).value = 'avg';
+    for (const net of nets) {
+      const row = p.latest[net];
+      box.appendChild(el('option', '', netName(net) + (row ? ' · ' + fmt(row[1], 2) + ' ₴' : ''))).value = net;
+    }
+    box.value = p.net;
+    const now = p.avgDays.length ? priceOn(Date.now()) : null;
+    $('optPrice').placeholder = now && now.src !== 'manual' ? 'otomatik: ' + fmt(now.v, 2) : 'otomatik';
+  }
+
+  /* The fuel card's money: what is in the tank, what filling it costs, this month's drives; and where the price is from. */
+  function drawPrice(st) {
+    const p = priceData, now = Date.now(), price = priceOn(now), tiles = $('fMoney'), line = $('fPrice');
+    tiles.textContent = '';
+    if (!price) {
+      tiles.hidden = true;
+      line.textContent = priceBusy || (!p.err && !p.tried) ? 'motorin fiyatı alınıyor…'
+        : 'motorin fiyatı alınamadı' + (p.err ? ' (' + p.err + ')' : '') + '; ayardan elle girilebilir';
+      return;
+    }
+    const factor = fuelFactor(), first = new Date(now);
+    first.setDate(1);
+    first.setHours(0, 0, 0, 0);
+    let km = 0, spent = 0;
+    for (const e of fuelData.log) {
+      if (e.k !== 'trip' || e.at < first.getTime() || (live && live.real && e.sid === live.sid)) continue;
+      km += e.km || 0;
+      spent += costOf((e.l || 0) * factor, e.at) || 0;
+    }
+    if (live && live.real) {
+      km += live.km || 0;
+      spent += costOf((live.l || 0) * factor, now) || 0;
+    }
+    const month = first.toLocaleDateString('tr-TR', { month: 'long' }).toLocaleUpperCase('tr-TR');
+    if (st.anchor) {
+      tiles.append(tile('DEPODAKİ', money(st.level * price.v), '₴', '≈ ' + fmt(st.level, 1) + ' L'),
+        tile('DOLDURMAK', money((st.cap - st.level) * price.v), '₴', '≈ ' + fmt(st.cap - st.level, 1) + ' L'));
+    } else tiles.append(tile('DOLU DEPO', money(st.cap * price.v), '₴', fmt(st.cap) + ' L'));
+    tiles.appendChild(tile(month, money(spent), '₴', fmt(km) + ' km kayıtlı'));
+    tiles.hidden = false;
+    let text = 'motorin ' + fmt(price.v, 2) + ' ₴/L · ' + netName(price.src);
+    if (price.src !== 'manual') {
+      const age = Math.round((dayOf(isoDay(now)) - dayOf(price.date)) / 864e5);
+      text += ', ' + (age <= 0 ? 'bugün' : age === 1 ? 'dün' : day(dayOf(price.date))) + (age > 7 ? ' (eski)' : '');
+      if (p.net !== 'avg' && price.src === 'avg') text += ' · ' + netName(p.net) + ' fiyatı yok';
+      if (p.err && (age > 7 || now - p.at > 2 * 864e5)) text += ' · güncellenemedi: ' + p.err;
+    }
+    line.textContent = text;
+  }
+
+  $('optNet').onchange = () => {
+    const p = priceData;
+    p.net = $('optNet').value || 'avg';
+    if (p.net !== 'avg' && p.ownNet !== p.net) {
+      // its latest price at once, its history with the next fetch
+      const row = p.latest[p.net];
+      p.own = row ? { [row[0]]: row[1] } : {};
+      p.ownNet = row ? p.net : null;
+      if (netRows) takeNets(netRows);
+    }
+    indexPrice(p);
+    savePrice();
+    fillNets();
+    draw();
+    drawLast();
+    refreshList();
+    if (p.net !== 'avg' && !netRows) refreshPrice(true);
+  };
+  $('optPrice').onchange = () => {
+    const text = String($('optPrice').value).trim().replace(',', '.'), v = parseFloat(text);
+    if (text && !PRICE_OK(v)) {
+      flash('Anlaşılmadı: ' + text + ' (₴/L, 10–500)', true);
+      $('optPrice').value = priceData.manual ? fmt(priceData.manual, 2) : '';
+      return;
+    }
+    priceData.manual = text ? Math.round(v * 100) / 100 : null;
+    $('optPrice').value = priceData.manual ? fmt(priceData.manual, 2) : '';
+    savePrice();
+    fillNets();
+    draw();
+    drawLast();
+    refreshList();
   };
 
   // ---------------------------------------------------------------- Bluetooth LE link
@@ -2683,7 +2972,11 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         : s.st !== 'run' && s.batt < 11.8 ? ['warning', '▲', 'akü zayıf'] : null) },
     { label: 'TÜKETİM', unit: (s) => (s.speed > 5 ? 'L/100' : 'L/sa'), d: 1,
       val: (s) => (s.speed > 5 ? ((s.fuel_lph * fuelFactor()) / s.speed) * 100 : s.fuel_lph * fuelFactor()),
-      sub: (s) => (s.speed > 5 ? 'anlık' : 'dururken') },
+      sub: (s) => {
+        const lph = s.fuel_lph * fuelFactor(), cost = costOf(s.speed > 5 ? (lph / s.speed) * 100 : lph, Date.now());
+        if (!ok(cost)) return s.speed > 5 ? 'anlık' : 'dururken';
+        return '≈ ' + money(cost) + (s.speed > 5 ? ' ₴/100 km' : ' ₴/sa');
+      } },
     { label: 'PEDAL', unit: '%', val: (s) => s.pedal / 2.55,
       sub: (s) => [s.brake_1 || s.brake_2 ? 'fren' : '', s.clutch ? 'debriyaj' : ''].filter(Boolean).join(' · ') },
     { label: 'YAKIT', unit: 'mm³', val: (s) => s.iq, sub: (s) => 'avans ' + fmt(s.soi) + '°' },
@@ -2820,10 +3113,12 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     const host = $('trip');
     host.textContent = '';
     if (!live) return;
-    const litres = live.l * fuelFactor();
+    const litres = live.l * fuelFactor(), cost = costOf(litres, Date.now());
     host.appendChild(el('span', '', 'BU YOLCULUK'));
-    for (const [name, value] of [['süre', dur(s.t)], ['yol', fmt(live.km, 1) + ' km'], ['yakıt', fmt(litres, 2) + ' L'],
-      ['ortalama', live.km >= 0.5 ? fmt((litres / live.km) * 100, 1) + ' L/100 km' : '–']]) {
+    const parts = [['süre', dur(s.t)], ['yol', fmt(live.km, 1) + ' km'], ['yakıt', fmt(litres, 2) + ' L'],
+      ['ortalama', live.km >= 0.5 ? fmt((litres / live.km) * 100, 1) + ' L/100 km' : '–']];
+    if (ok(cost)) parts.push(['maliyet', '≈ ' + money(cost) + ' ₴']);
+    for (const [name, value] of parts) {
       const part = el('span', '', name);
       part.appendChild(el('b', '', value));
       host.appendChild(part);
@@ -3109,13 +3404,15 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       return box;
     }
     const trip = digest.trip, ev = digest.ev || [];
-    const litres = trip.l * factor, l100 = trip.l100 === null ? null : trip.l100 * factor;
+    const litres = trip.l * factor, l100 = trip.l100 === null ? null : trip.l100 * factor, cost = costOf(litres, t0);
+    const per = l100 === null ? NaN : costOf(l100, t0);
     const avg = trip.run_s >= 60 ? trip.km / (trip.run_s / 3600) : NaN, run = durTile(trip.run_s), idle = durTile(trip.idle_s);
     const tiles = el('div', 'tiles');
     tiles.append(
       tile('MESAFE', fmt(trip.km, 1), 'km', ''),
-      tile('TÜKETİM', fmt(l100, 1), 'L/100', l100 === null ? 'yol çok kısa' : 'litre / 100 km'),
-      tile('YAKIT', fmt(litres, 2), 'L', factor !== 1 ? 'düzeltme ×' + fmt(factor, 2) : 'tahmini'),
+      tile('TÜKETİM', fmt(l100, 1), 'L/100', l100 === null ? 'yol çok kısa' : ok(per) ? '≈ ' + money(per) + ' ₴/100 km' : 'litre / 100 km'),
+      ok(cost) ? tile('MALİYET', money(cost), '₴', fmt(litres, 2) + ' L' + (factor !== 1 ? ' · ×' + fmt(factor, 2) : ', tahmini'))
+        : tile('YAKIT', fmt(litres, 2), 'L', factor !== 1 ? 'düzeltme ×' + fmt(factor, 2) : 'tahmini'),
       tile('ÇALIŞMA', run[0], run[1], 'kayıt ' + dur(digest.dur_s)),
       tile('RÖLANTİ', idle[0], idle[1], trip.run_s ? '%' + fmt((trip.idle_s / trip.run_s) * 100) + ' oranında' : ''),
       tile('ORT. HIZ', fmt(avg), 'km/sa', 'motor çalışırken'));
@@ -3317,6 +3614,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     else if (sum && !sum.empty) {
       parts.push(dur(sum.dur_s), fmt(sum.km, 1) + ' km');
       if (ok(sum.l100)) parts.push(fmt(sum.l100 * fuelFactor(), 1) + ' L/100 km');
+      const cost = costOf(sum.l * fuelFactor(), Date.parse(meta.t0));
+      if (ok(cost)) parts.push('≈ ' + money(cost) + ' ₴');
     }
     parts.push(meta.blocks + ' blok', Math.ceil(meta.bytes / 1024) + ' kB');
     return parts.join(' · ') + (meta.shared ? '  ✓ gönderildi' : '') + (meta.sent >= meta.n && meta.sent ? '  ⇡ aktarıldı' : '');
@@ -4107,6 +4406,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   $('optSink').value = store.get('sink', '');
   $('optLayout').value = store.get('layout', '');
   $('optCap').value = fuelData.cap;
+  $('optPrice').value = priceData.manual ? fmt(priceData.manual, 2) : '';
+  fillNets();
   $('optLayout').onchange = () => store.set('layout', $('optLayout').value.trim());
   $('optAll').onchange = () => store.set('all', $('optAll').checked ? '1' : '');
   $('optGps').onchange = () => store.set('gps', $('optGps').checked ? '1' : '');
@@ -4125,7 +4426,10 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     // a locked phone stops the page: the scan report says when, to tell that apart from an adapter that hangs
     if (scan) scan.lines.push(JSON.stringify({ k: 'page', x: document.hidden ? 'hidden' : 'visible', s: scanSeconds() }));
     if (document.hidden) flush();
-    else keepAwake().then(() => { if (scan) drawScan(); });
+    else {
+      keepAwake().then(() => { if (scan) drawScan(); });
+      refreshPrice(!!priceData.err && Date.now() - priceData.tried > 30e3);
+    }
   });
   window.addEventListener('pagehide', () => { flush(); });
   setInterval(() => {
@@ -4133,6 +4437,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     push();
     refreshList();
     if (recorder && lastAt && Date.now() - lastAt > 5000) draw();
+    refreshPrice();
   }, 2000);
 
   buildTiles();
@@ -4156,6 +4461,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       draw();
     }
   });
+  refreshPrice();
   if (/[?&]sim\b/.test(location.search)) start(true).catch((error) => tail(String(error)));
 })();
 </script>
