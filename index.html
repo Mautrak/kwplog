@@ -1628,7 +1628,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   'use strict';
   const K = KWPLOG, $ = (id) => document.getElementById(id);
   // this page's own revision, raised with each change to it: CONFIG.build names the profile, not the page
-  const PAGE_REV = '20261221-2';
+  const PAGE_REV = '20261221-3';
   const cp = K.compileProfile(CONFIG.profile);
   const TEXT = { idle: 'HAZIR', setup: 'ADAPTÖR HAZIRLANIYOR', wait: 'KONTAK BEKLENİYOR', rec: 'KAYIT', link: 'BAĞLANTI KOPTU, DENENİYOR' };
   const UUID16 = (n) => '0000' + n + '-0000-1000-8000-00805f9b34fb';
@@ -3868,25 +3868,47 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     }
   }
 
-  /* The units stored scans found, the instrument cluster candidate first and the engine last, and per address what is
+  /* Units any scan found, kept apart from the reports, of which only the newest three are kept: a unit found once
+   * stays known after the scan that found it is gone. */
+  function unitsSaved() {
+    let list;
+    try {
+      list = JSON.parse(store.get('units', '[]'));
+    } catch (error) { return []; }
+    return Array.isArray(list) ? list.filter((u) => u && Number.isInteger(u.a) && u.a >= 0 && u.a <= 0xff &&
+      (u.how === 'fast' || u.how === 'slow') && typeof u.b === 'string' && typeof u.kw === 'string') : [];
+  }
+
+  /* The units scans found, the instrument cluster candidate first and the engine last, and per address what is
    * already known: the requests that got an answer, data or a refusal, one that gave data, the header the unit took and
-   * its identity. */
+   * its identity. Units come from the stored reports, their wake-ups and the plans of scans that read known units,
+   * and from the units kept apart; key bytes from whichever has them. */
   function knownUnits() {
     const units = new Map(), seen = new Map();
     const at = (a) => {
       if (!seen.has(a)) seen.set(a, { done: new Set(), good: '', header: '', id: '' });
       return seen.get(a);
     };
+    const add = (a, how, b, kw) => {
+      const key = how + ':' + hx2(a) + ':' + (b || '');
+      if (!units.has(key)) units.set(key, { a, how, b: b || '', kw: kw || '' });
+      else if (kw && !units.get(key).kw) units.get(key).kw = kw;
+    };
+    const keys = new Map();   // key bytes a known scan's wake-up saw, by address
     for (const stored of scansStored()) {
       for (const text of String(stored.text || '').split('\n')) {
         let r;
         try {
           r = JSON.parse(text);
         } catch (error) { continue; }
-        if ((r.k === 'fast' || r.k === 'slow') && r.kw) {
-          const key = r.k + ':' + r.a + ':' + (r.b || '');
-          if (!units.has(key)) units.set(key, { a: parseInt(r.a, 16), how: r.k, b: r.b || '', kw: r.kw });
-        } else if (r.k === 'read' && (r.d || /^negative/.test(r.err || ''))) {
+        if ((r.k === 'fast' || r.k === 'slow') && r.kw) add(parseInt(r.a, 16), r.k, r.b, r.kw);
+        else if (r.k === 'plan' && Array.isArray(r.units)) {
+          for (const item of r.units) {
+            const m = /^(fast|slow) ([0-9A-F]{2})(?: (\d+))?$/.exec(String(item));
+            if (m) add(parseInt(m[2], 16), m[1], m[3], '');
+          }
+        } else if (r.k === 'wake' && r.kw && !keys.has(r.a)) keys.set(r.a, r.kw);
+        else if (r.k === 'read' && (r.d || /^negative/.test(r.err || ''))) {
           const known = at(r.a);
           known.done.add(r.c);
           known.header = known.header || (r.h === 1 ? 'bare' : typeof r.h === 'string' && WAYS[r.h] ? r.h : 'addr');
@@ -3895,7 +3917,12 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         }
       }
     }
-    return { units: Array.from(units.values()).sort((x, y) => readRank(x) - readRank(y) || x.a - y.a), seen };
+    for (const u of unitsSaved()) add(u.a, u.how, u.b, u.kw);
+    for (const u of units.values()) if (!u.kw && keys.has(hx2(u.a))) u.kw = keys.get(hx2(u.a));
+    const list = Array.from(units.values()).sort((x, y) => readRank(x) - readRank(y) || x.a - y.a);
+    const text = JSON.stringify(list.map((u) => ({ a: u.a, how: u.how, b: u.b, kw: u.kw })));
+    if (text !== store.get('units', '')) store.set('units', text);
+    return { units: list, seen };
   }
 
   const readRank = (unit) => (unit.a === 0xc0 ? 0 : unit.a === 0x11 ? 2 : 1);
@@ -4084,7 +4111,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         await recover(elm, line);
         woke = await hit.wake();
       }
-      line({ k: 'wake', a: A, r: woke.r || woke.refused });
+      line({ k: 'wake', a: A, r: woke.r || woke.refused, kw: woke.kw || undefined });
+      if (woke.kw && !unit.kw) unit.kw = woke.kw;
       if (woke.up && unit.way !== 'addr') await prepare();
       return !!woke.up;
     };
