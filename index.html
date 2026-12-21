@@ -1627,6 +1627,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
 (function () {
   'use strict';
   const K = KWPLOG, $ = (id) => document.getElementById(id);
+  // this page's own revision, raised with each change to it: CONFIG.build names the profile, not the page
+  const PAGE_REV = '20261221-2';
   const cp = K.compileProfile(CONFIG.profile);
   const TEXT = { idle: 'HAZIR', setup: 'ADAPTÖR HAZIRLANIYOR', wait: 'KONTAK BEKLENİYOR', rec: 'KAYIT', link: 'BAĞLANTI KOPTU, DENENİYOR' };
   const UUID16 = (n) => '0000' + n + '-0000-1000-8000-00805f9b34fb';
@@ -2187,12 +2189,27 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       dtc_last: digest.dtc ? digest.dtc.last : null, rc: digest.run_counter_min || null };
   }
 
+  /* The hunted counters in a recording: each one's first and last answer. */
+  function countersOf(records) {
+    const out = {};
+    for (const r of records) {
+      if (r.k !== 'x' || !r.d || HUNT.indexOf(r.c) < 0) continue;
+      const p = K.unhex(r.d);
+      if (p[0] !== 0x61 || p[1] !== parseInt(r.c.slice(2), 16) || p.length < 3) continue;
+      if (!out[r.c]) out[r.c] = [r.d, r.d];
+      else out[r.c][1] = r.d;
+    }
+    return Object.keys(out).length ? out : null;
+  }
+
   async function studyAndStore(sid) {
     const meta = sessions.get(sid);
     if (!meta || meta.open) return null;
-    const { digest } = await study(sid);
+    const { digest, records } = await study(sid, true);
     if (!sessions.has(sid)) return null;
     meta.sum = summarize(digest);
+    const counters = countersOf(records || []);
+    if (counters) meta.sum.ctr = counters;
     dirty.add(sid);
     await flush();
     if (ledgerTrip(meta)) saveFuel();
@@ -2285,6 +2302,9 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
       const drop = new Set(fuelData.log.filter((e) => e.k === 'trip').sort((a, b) => a.at - b.at).slice(0, excess));
       fuelData.log = fuelData.log.filter((e) => !drop.has(e));
     }
+    // the counters of the newest 60 drives are enough to compare drives
+    const counted = fuelData.log.filter((e) => e.k === 'trip' && e.ctr).sort((a, b) => b.at - a.at);
+    for (const e of counted.slice(60)) delete e.ctr;
     store.set('fuel', JSON.stringify(fuelData));
   }
 
@@ -2339,6 +2359,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     if (!sum || sum.empty || sum.src === 'demo' || !ok(at)) return false;
     const entry = { k: 'trip', sid: meta.sid, at, end: at + (sum.dur_s || 0) * 1000, km: sum.km, l: sum.l, run_s: sum.run_s,
       rc: sum.rc, dtc: sum.dtc_last };
+    if (sum.ctr) entry.ctr = sum.ctr;
     const index = fuelData.log.findIndex((e) => e.k === 'trip' && e.sid === meta.sid);
     if (index < 0) fuelData.log.push(entry);
     else if (JSON.stringify(fuelData.log[index]) !== JSON.stringify(entry)) fuelData.log[index] = entry;
@@ -2984,6 +3005,14 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     { label: 'LAMBDA', unit: '', d: 2, val: (s) => s.lam, sub: (s) => 'hava ' + fmt(s.air_kgh) + ' kg/sa' },
   ];
 
+  /* Looking for a distance counter in the engine ECU: the local identifiers that answered the module scan with what
+   * may be counters, 21A0 beside the run counter (21A1) first. Every drive reads them at its start and its end, 21A0
+   * also every minute and the rest every five, so a drive shows which of them moves with the kilometres. Read
+   * requests only, the same the scan made. */
+  const HUNT = ['21A0', '21A5', '21A6', '21A7', '21A8', '21A9', '21B1', '21B3', '212C', '217C', '21CA', '21CB', '21CC', '21CD'];
+  const RECORD_PROFILE = Object.assign({}, CONFIG.profile, { reads: CONFIG.profile.reads.concat(HUNT.map((c) =>
+    ({ c, on: ['start', 'stop'], every_s: c === '21A0' ? 60 : 300, about: 'distance counter hunt' }))) });
+
   let recorder = null, link = null, stopping = false, tracker = null, lastSample = null, lastAt = 0, rate = 0, lock = null;
   let hist = [], liveMarks = [], live = null, liveStrip = null;
   const wants = CONFIG.wants.map((want) => ({ id: want.id, say: want.say, need: want.need_s,
@@ -3173,8 +3202,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     lastSample = null;
     const elm = new K.Elm(link, { now: () => performance.now() });
     recorder = new K.Recorder({
-      elm, profile: CONFIG.profile, out, now: () => performance.now(),
-      meta: { app: CONFIG.build, dev: link.name, ua: navigator.userAgent.slice(0, 120), src: demo ? 'demo' : 'phone' },
+      elm, profile: RECORD_PROFILE, out, now: () => performance.now(),
+      meta: { app: CONFIG.build, page: PAGE_REV, dev: link.name, ua: navigator.userAgent.slice(0, 120), src: demo ? 'demo' : 'phone' },
       onBlock, onState: setState,
       reconnect: async () => {
         for (;;) {
@@ -3390,6 +3419,64 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
 
   /* One trip: the figures, alerts, events and fault codes; full adds the charts and tables. Charts need the element
    * to be on screen to know their width, so the caller runs view.mount() after inserting it. */
+  /* The engine ECU's counters through a drive, and since the drive before it. One that moves with the kilometres is a
+   * distance counter: up to four bytes read as a number, longer answers by the bytes that changed. The card lists only
+   * what moved; the full summary all of them. */
+  function counterView(meta, full) {
+    const sum = meta.sum, ctr = sum && sum.ctr;
+    if (!ctr) return null;
+    const at = Date.parse(meta.t0);
+    let prev = null;
+    for (const e of fuelData.log) if (e.k === 'trip' && e.ctr && e.sid !== meta.sid && e.at < at && (!prev || e.at > prev.at)) prev = e;
+    const bytes = (d) => Array.from(K.unhex(d).subarray(2));
+    const number = (b) => b.reduce((v, x) => v * 256 + x, 0);
+    const shown = (d) => {
+      const b = bytes(d);
+      return b.length <= 4 ? String(number(b)) : b.map(hx2).join(' ');
+    };
+    const change = (a, b) => {
+      if (!a || !b) return '–';
+      const x = bytes(a), y = bytes(b);
+      if (x.length <= 4 && x.length === y.length) {
+        const d = number(y) - number(x);
+        return d > 0 ? '+' + d : String(d);
+      }
+      const parts = [];
+      for (let i = 0; i < Math.max(x.length, y.length); i++) {
+        if (x[i] !== y[i]) parts.push((i + 1) + '. bayt ' + (x[i] === undefined ? '–' : hx2(x[i])) + '→' + (y[i] === undefined ? '–' : hx2(y[i])));
+      }
+      return parts.length ? parts.join(', ') : '0';
+    };
+    const rows = HUNT.filter((c) => ctr[c]).map((c) => [c, shown(ctr[c][0]), shown(ctr[c][1]), change(ctr[c][0], ctr[c][1]),
+      prev && prev.ctr[c] ? change(prev.ctr[c][1], ctr[c][0]) : '–']);
+    const moved = rows.filter((row) => row[3] !== '0' || (row[4] !== '0' && row[4] !== '–'));
+    const rc = sum.rc, minutes = rc && ok(rc[0]) && ok(rc[1]) ? rc[1] - rc[0] : null;
+    const box = el('div');
+    box.appendChild(el('h4', '', 'KM SAYACI ARAMASI'));
+    box.appendChild(el('p', 'note', 'Bu sürüş ' + fmt(sum.km, 1) + ' km' + (minutes !== null ? ', motor beyninin çalışma sayacı +' + minutes + ' dk' : '') +
+      '. Motor beynindeki sayaçlar sürüşün başında, sonunda ve arada okundu; kilometreyle birlikte artan, km sayacıdır.' +
+      (prev ? '' : ' “Önceki sürüşten” sütunu bir sonraki sürüşte dolar.')));
+    // a number that grew during the drive: per kilometre and per engine minute, to tell distance from time
+    for (const c of HUNT) {
+      const pair = ctr[c];
+      if (!pair) continue;
+      const x = bytes(pair[0]), y = bytes(pair[1]), d = number(y) - number(x);
+      if (x.length > 4 || x.length !== y.length || d <= 0) continue;
+      const per = [];
+      if (sum.km >= 0.5) per.push('1 birim ≈ ' + auto(sum.km / d) + ' km');
+      if (minutes) per.push('≈ ' + auto(minutes / d) + ' dk');
+      box.appendChild(el('p', 'note', c + ' sürüşte +' + d + (per.length ? ': ' + per.join(', ') : '')));
+    }
+    if (!moved.length) box.appendChild(el('p', 'note', 'Bu sürüşte sayaçların hiçbiri değişmedi.'));
+    if (full) box.appendChild(table(['Kayıt', 'Başta', 'Sonda', 'Sürüşte', 'Önceki sürüşten'], rows));
+    // on the card the changes alone, with a number's value at the end: long answers in hex do not fit a phone
+    else if (moved.length) {
+      box.appendChild(table(['Kayıt', 'Sonda', 'Sürüşte', 'Önceki sürüşten'], moved.map((row) =>
+        [row[0], bytes(ctr[row[0]][1]).length <= 4 ? row[2] : '', row[3], row[4]])));
+    }
+    return box;
+  }
+
   function tripView(meta, digest, S, full) {
     const box = el('div', 'tripview'), t0 = Date.parse(digest.t0), factor = fuelFactor();
     const when = (t) => clock(t0 + t * 1000, true);
@@ -3480,6 +3567,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
         })));
       }
     }
+    const hunt = counterView(meta, full);
+    if (hunt) box.appendChild(hunt);
     if (!full) {
       const more = el('button', 'wide', 'AYRINTILI ÖZET · grafikler ve tablolar');
       more.onclick = () => openSheet(meta.sid);
@@ -4161,21 +4250,24 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   const answering = (hits) => hits.map((hit) => '0x' + hx2(hit.a)).join(' ') || 'yok';
 
   /* One probe of a sweep. A dropped link, or an adapter that stopped answering, is brought back and the probe made
-   * again; a second failure ends the scan. An adapter that restarted by itself is set up again first. */
+   * again; an address that does it twice is noted as stalling the adapter and passed by, so a scan resumed later does
+   * not stop there again. An adapter that restarted by itself is set up again first. */
   async function probe(elm, line, protocol, wakeUp) {
     if (elm.needsSetup) {
       line({ k: 'reset', s: scanSeconds() });
       await elm.setup();
       await protocol();
     }
-    try {
-      return await wakeUp();
-    } catch (error) {
-      if (scan.stop || !(error instanceof K.ElmTimeout || error instanceof K.LinkLost)) throw error;
-      line({ k: 'lost', x: String(error.message).slice(0, 120), s: scanSeconds() });
-      await recover(elm, line);
-      await protocol();
-      return wakeUp();
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await wakeUp();
+      } catch (error) {
+        if (scan.stop || !(error instanceof K.ElmTimeout || error instanceof K.LinkLost)) throw error;
+        line({ k: 'lost', x: String(error.message).slice(0, 120), s: scanSeconds() });
+        await recover(elm, line);
+        await protocol();
+        if (attempt >= 2) return { r: 'NO PROMPT', up: false };
+      }
     }
   }
 
@@ -4242,10 +4334,15 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     await protocol();
     const before = slowBefore(), units = [], bauds = [['10', '10400'], ['96', '9600']];
     if (before.tried.size) line({ k: 'resume', tried: before.tried.size, found: before.found.map((u) => hx2(u.a) + ' ' + u.b) });
+    // units that answer fast init are known already, and the adapter stopped answering at a 5 baud wake-up of the engine ECU
+    const fastAt = new Set(knownUnits().units.filter((u) => u.how === 'fast' && u.a < 0x80).map((u) => u.a));
+    if (fastAt.size) {
+      line({ k: 'note', x: 'not woken at 5 baud, they answer fast init: ' + Array.from(fastAt).sort((x, y) => x - y).map(hx2).join(' ') });
+    }
     for (const [j, [baud, rate]] of bauds.entries()) {
       for (const [i, a] of SLOW_ORDER.entries()) {
         if (scan.stop) return;
-        if (before.tried.has(rate + ':' + hx2(a))) continue;
+        if (before.tried.has(rate + ':' + hx2(a)) || fastAt.has(a)) continue;
         const woke = await probe(elm, line, protocol, () => wakeSlow(elm, a, baud));
         if (woke.refused) {
           line({ k: 'note', x: 'adapter refused ' + woke.refused });
@@ -4293,7 +4390,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     drawScan();
     // the tank as the page estimates it, so scans made at different levels can be lined up against a byte
     line({ k: 'h', f: 'kwplog-scan/1', sid: scan.sid, t0: wall.toISOString(), tzo: -wall.getTimezoneOffset(), mode,
-      app: CONFIG.build, dev: ble.name, ua: navigator.userAgent.slice(0, 120),
+      app: CONFIG.build, page: PAGE_REV, dev: ble.name, ua: navigator.userAgent.slice(0, 120),
       fuel: { level: st.anchor ? Math.round(st.level * 10) / 10 : null, lamp: st.lamp ? st.lamp.stage : 0 } });
     await keepAwake();
     if (!lock) line({ k: 'note', x: 'no screen wake lock' });
@@ -4443,7 +4540,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
   buildTiles();
   drawScan();
   setState('idle');
-  tail('kwplog ' + CONFIG.build + ' · ' + CONFIG.profile.id + ' rev ' + CONFIG.profile.rev);
+  tail('kwplog sayfa ' + PAGE_REV + ' · profil ' + CONFIG.build + ' · ' + CONFIG.profile.id + ' rev ' + CONFIG.profile.rev);
   openDb().then(async () => {
     const metas = Array.from(sessions.values()).sort((a, b) => (a.sid < b.sid ? -1 : 1));
     let changed = false;
