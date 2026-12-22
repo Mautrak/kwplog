@@ -133,6 +133,31 @@
   th:first-child, td:first-child { text-align: left; }
   th { color: var(--dim); font-weight: 600; }
 
+  /* the car's fuel gauge, to set the level on */
+  #fDial { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+  #dial { display: block; width: 100%; max-width: 310px; margin: 0 auto; touch-action: none; user-select: none;
+    -webkit-user-select: none; -webkit-touch-callout: none; cursor: pointer; }
+  #dial .face { fill: #0d1013; stroke: var(--line); stroke-width: 1.5; }
+  #dial .tick { stroke: #f1f3f5; stroke-width: 5.4; }
+  #dial .red .tick { stroke: #c0392f; stroke-width: 2.5; }
+  #dial .ring { fill: var(--raise); stroke: var(--dim); stroke-width: 1.4; }
+  #dial .hit { fill: transparent; }
+  #dial .line { outline: none; }
+  #dial .line:focus-visible .ring { stroke: var(--fg); stroke-width: 2.6; }
+  #dial .line[aria-pressed=true] .ring { fill: var(--s1); stroke: var(--s1); }
+  #dial text { fill: #f1f3f5; font: 500 19px/1 "Arial Narrow", "Helvetica Neue", var(--sans); font-stretch: condensed; }
+  #dial .pump { fill: #9aa3ad; } #dial .hose { fill: none; stroke: #9aa3ad; stroke-width: 2; stroke-linecap: round; }
+  #dial .glass { fill: #0d1013; }
+  #dial .needle { fill: #f6f8fa; opacity: .45; transition: transform .18s ease-out, opacity .18s; }
+  #dial.set .needle { opacity: 1; }
+  #dial.drag .needle { transition: none; }
+  #dial .hub { fill: #20262e; stroke: #323b46; stroke-width: 1.5; }
+  #dialSay { text-align: center; font-size: 20px; font-weight: 700; line-height: 1.25; margin-top: 6px; }
+  #dialLitres { text-align: center; color: var(--dim); min-height: 1.35em; }
+  #dialHint { text-align: center; }
+  #dialYes:not([disabled]) { background: #1c3f6b; border-color: var(--s1); }
+  @media (prefers-reduced-motion: reduce) { #dial .needle { transition: none; } }
+
   /* recordings */
   #list .rec { border-top: 1px solid var(--line); padding: 10px 0; }
   .rcap { display: block; width: 100%; min-height: 0; padding: 0; border: 0; background: none; text-align: left; font-weight: 400; }
@@ -197,7 +222,14 @@
   <div class="note" id="fPrice"></div>
   <div class="note" id="fLampNote"></div>
   <div class="fl"><span class="note" id="fLast"></span><button class="small" id="fUndo" hidden>GERİ AL</button></div>
-  <div class="grid3"><button id="fFull">DEPO DOLDU</button><button id="fAdd">YAKIT ALDIM</button><button id="fGauge">GÖSTERGE</button></div>
+  <div class="grid3"><button id="fFull">DEPO DOLDU</button><button id="fAdd">YAKIT ALDIM</button><button id="fGauge" aria-expanded="false" aria-controls="fDial">GÖSTERGE</button></div>
+  <div id="fDial" hidden>
+    <svg id="dial" viewBox="-116 -148 232 230" role="group" aria-label="yakıt göstergesi"></svg>
+    <div id="dialSay" aria-live="polite"></div>
+    <div id="dialLitres"></div>
+    <p class="note" id="dialHint">Kontak açıkken, düz yerde oku; yokuşta ibre yanıltır.</p>
+    <div class="grid3"><button id="dialNo">VAZGEÇ</button><button id="dialType">LİTRE YAZ</button><button id="dialYes" disabled>KAYDET</button></div>
+  </div>
   <div class="grid2"><button class="warning" id="fLamp1"><b>▲</b>IŞIK YANDI</button><button class="critical" id="fLamp2"><b>▲</b>IŞIK YANIP SÖNÜYOR</button></div>
 </section>
 
@@ -1634,8 +1666,8 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
    * first page; CONFIG.build names the profile build, not the page. Pages up to 20261221-5 knew only dated revisions
    * and look for one when they check the site for a newer page, so the comment line below carries this version in
    * that form, and changes with it:
-   * const PAGE_REV = '1-11-0' */
-  const PAGE_REV = '1.11.0';
+   * const PAGE_REV = '1-12-0' */
+  const PAGE_REV = '1.12.0';
   const cp = K.compileProfile(CONFIG.profile);
   const TEXT = { idle: 'HAZIR', setup: 'ADAPTÖR HAZIRLANIYOR', wait: 'KONTAK BEKLENİYOR', rec: 'KAYIT', link: 'BAĞLANTI KOPTU, DENENİYOR' };
   const UUID16 = (n) => '0000' + n + '-0000-1000-8000-00805f9b34fb';
@@ -2494,7 +2526,7 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     if (e.k === 'full') return 'depo dolduruldu' + (e.add ? ', ' + fmt(e.add, 1) + ' L' : '');
     if (e.k === 'add') return fmt(e.add, 1) + ' L yakıt alındı';
     if (e.k === 'lamp') return LAMP[e.stage] ? LAMP[e.stage].word : 'yakıt ışığı';
-    return 'göstergeye göre ' + fmt(e.litres, 1) + ' L';
+    return (ok(e.dial) ? 'gösterge ' + dialWords(e.dial) + ', ' : 'göstergeye göre ') + fmt(e.litres, 1) + ' L';
   }
 
   function lastFuelEvent() {
@@ -2612,16 +2644,161 @@ const CONFIG = {"build":"20261220-130411","profile":{"id":"corsa-c-z13dt-6jo","r
     if (fuelNow().anchor) flash(fmt(litres, 1) + ' L eklendi');
     else flash('Kaydedildi; menzil için depo durumunu da gir', true);
   };
-  $('fGauge').onclick = () => {
-    const answer = prompt('Göstergedeki yakıt: 1/4, 3/8, 1/2 gibi kesir ya da litre (örn. 20)', '1/2');
+
+  /* The fuel gauge as it is in the car, drawn after a photo of it: the needle turns about a point below the middle of the
+   * dial, and these are its angles at the lines, in degrees from upright, with the share of the tank each stands for.
+   * The scale goes on a little below the red line. In units of a hundredth of the needle's length. */
+  const DIAL = [
+    { deg: -40, at: 0.05, name: 'kırmızı çizgi', short: 'kırmızı', of: 'kırmızının', red: true },
+    { deg: -22, at: 0.25, name: 'çeyrek depo', short: 'çeyrek', of: 'çeyreğin' },
+    { deg: 0, at: 0.5, name: 'yarım depo', short: 'yarım', of: 'yarımın', text: '1/2' },
+    { deg: 22, at: 0.75, name: 'dörtte üç depo', short: 'dörtte üç', of: 'dörtte üçün' },
+    { deg: 42.5, at: 1, name: 'dolu depo', short: 'dolu', of: 'dolunun', text: '1/1' },
+  ];
+  const DIAL_STOPS = [{ deg: -44, at: 0 }].concat(DIAL);
+  const dial = { deg: 0, set: false, needle: null, lines: [], from: null, moved: false };
+
+  /* From one scale of the gauge to the other, angle to share of the tank or back, straight between the stops. */
+  function dialTo(to, from, value) {
+    let i = 1;
+    while (i < DIAL_STOPS.length - 1 && value > DIAL_STOPS[i][from]) i++;
+    const lo = DIAL_STOPS[i - 1], hi = DIAL_STOPS[i], t = (value - lo[from]) / (hi[from] - lo[from]);
+    return lo[to] + Math.min(Math.max(t, 0), 1) * (hi[to] - lo[to]);
+  }
+
+  // where the needle stands, in words: nobody needs fractions to read a gauge
+  function dialWords(at) {
+    const deg = dialTo('deg', 'at', at), on = DIAL.find((line) => Math.abs(line.deg - deg) < 0.5);
+    if (on) return on.name;
+    const i = DIAL.findIndex((line) => line.deg > deg);
+    if (i === 0) return 'kırmızının altı';
+    const lo = DIAL[i - 1], hi = DIAL[i], t = (deg - lo.deg) / (hi.deg - lo.deg);
+    return t < 0.3 ? lo.of + ' biraz üstü' : t > 0.7 ? hi.of + ' biraz altı' : lo.short + ' ile ' + hi.short + ' arası';
+  }
+
+  function drawDial() {
+    dial.needle.style.transform = 'rotate(' + dial.deg.toFixed(2) + 'deg)';
+    $('dial').classList.toggle('set', dial.set);
+    for (const line of dial.lines) {
+      line.node.setAttribute('aria-pressed', String(dial.set && line.deg === dial.deg));
+      line.node.setAttribute('aria-label', line.name + ', yaklaşık ' + fmt(line.at * fuelData.cap) + ' litre');
+    }
+    const at = dialTo('at', 'deg', dial.deg);
+    $('dialSay').textContent = dial.set ? dialWords(at).toLocaleUpperCase('tr') : 'İbre nerede?';
+    $('dialLitres').textContent = dial.set ? '≈ ' + fmt(at * fuelData.cap) + ' L' : 'Çizgiye dokun ya da ibreyi sürükle.';
+    $('dialYes').disabled = !dial.set;
+  }
+
+  /* The needle put at an angle, or on a line that is close enough. */
+  function dialSet(deg, reach) {
+    const near = DIAL.reduce((best, line) => (Math.abs(line.deg - deg) < Math.abs(best.deg - deg) ? line : best));
+    dial.deg = Math.abs(near.deg - deg) <= reach ? near.deg : Math.min(Math.max(deg, DIAL_STOPS[0].deg), DIAL[DIAL.length - 1].deg);
+    dial.set = true;
+    drawDial();
+  }
+
+  function buildDial() {
+    const root = $('dial'), rad = Math.PI / 180;
+    const along = (r, deg) => (r * Math.sin(deg * rad)).toFixed(2) + ' ' + (-r * Math.cos(deg * rad)).toFixed(2);
+    svg('circle', { class: 'face', cx: 0, cy: -33, r: 110 }, root);
+    const pump = svg('g', { transform: 'translate(-64 -4)' }, root);
+    svg('path', { class: 'pump', d: 'M-10 10V-11q0-1.5 1.5-1.5H2.500q1.500 0 1.500 1.500V10h1.500v3H-11.500v-3z' }, pump);
+    svg('path', { class: 'glass', d: 'M-7-9.500H1v7.500H-7z' }, pump);
+    svg('path', { class: 'hose', d: 'M4-9.500l5 4.500V5q0 3.500-2.500 3.500T4 5' }, pump);
+    for (const spec of DIAL) {
+      const g = svg('g', { class: 'line' + (spec.red ? ' red' : ''), role: 'button', tabindex: 0 }, root);
+      // the button: the line itself and the ring at its outer end, with room for a finger around both
+      svg('path', { class: 'hit', d: 'M' + along(62, spec.deg - 8) + 'L' + along(138, spec.deg - 8) + 'L' + along(138, spec.deg + 8) +
+        'L' + along(62, spec.deg + 8) + 'z' }, g);
+      for (const off of spec.red ? [-1.2, 1.2] : [0]) {
+        svg('path', { class: 'tick', d: 'M' + along(72, spec.deg + off) + 'L' + along(100, spec.deg + off) }, g);
+      }
+      const [x, y] = along(118, spec.deg).split(' ');
+      svg('circle', { class: 'ring', cx: x, cy: y, r: 7.5 }, g);
+      if (spec.text) {
+        const [tx, ty] = along(54, spec.deg).split(' ');
+        svg('text', { x: tx, y: Number(ty) + 6.5, 'text-anchor': 'middle' }, root).textContent = spec.text;
+      }
+      g.addEventListener('click', () => { if (!dial.moved) dialSet(spec.deg, 0); });
+      g.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        dialSet(spec.deg, 0);
+      });
+      dial.lines.push(Object.assign({ node: g }, spec));
+    }
+    dial.needle = svg('path', { class: 'needle', d: 'M-4.200-20L-1.900-100H1.900L4.200-20z' }, root);
+    svg('circle', { class: 'hub', cx: 0, cy: 0, r: 25 }, root);
+
+    // the finger's angle about the needle's pivot; none too close to it or below it
+    const angle = (event) => {
+      const box = root.getBoundingClientRect(), view = root.viewBox.baseVal;
+      const unit = Math.min(box.width / view.width, box.height / view.height);
+      const x = (event.clientX - box.left - box.width / 2) / unit + view.x + view.width / 2;
+      const y = (event.clientY - box.top - box.height / 2) / unit + view.y + view.height / 2;
+      const deg = Math.atan2(x, -y) / rad;
+      return Math.hypot(x, y) < 20 || Math.abs(deg) > 80 ? null : deg;
+    };
+    root.addEventListener('pointerdown', (event) => {
+      const deg = angle(event);
+      if (deg === null || dial.from) return;
+      dial.from = { id: event.pointerId, x: event.clientX, y: event.clientY };
+      dial.moved = false;
+      root.setPointerCapture(event.pointerId);
+      dialSet(deg, 6);   // a tap takes the line it is near to
+    });
+    root.addEventListener('pointermove', (event) => {
+      const from = dial.from, deg = angle(event);
+      if (!from || from.id !== event.pointerId || deg === null) return;
+      if (!dial.moved && Math.hypot(event.clientX - from.x, event.clientY - from.y) < 6) return;
+      dial.moved = true;
+      root.classList.add('drag');
+      dialSet(deg, 2);   // a drag only one it is almost on
+    });
+    const end = (event) => {
+      if (!dial.from || dial.from.id !== event.pointerId) return;
+      dial.from = null;
+      root.classList.remove('drag');
+      setTimeout(() => { dial.moved = false; }, 50);   // after the click that may follow the end of a drag
+    };
+    root.addEventListener('pointerup', end);
+    root.addEventListener('pointercancel', end);
+  }
+
+  function openDial(open) {
+    if (open && !dial.needle) buildDial();
+    $('fDial').hidden = !open;
+    $('fGauge').setAttribute('aria-expanded', String(open));
+    if (!open) return;
+    // the needle waits where the estimate has it, dimmed until it is put where the car has it
+    const st = fuelNow();
+    dial.deg = st.anchor ? dialTo('deg', 'at', st.level / st.cap) : 0;
+    dial.set = false;
+    drawDial();
+    $('fDial').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+
+  function levelRead(litres, at) {
+    const event = { k: 'level', at: Date.now(), litres: Math.round(litres * 10) / 10 };
+    if (at !== undefined) event.dial = Math.round(at * 1000) / 1000;
+    openDial(false);
+    fuelEvent(event);
+    flash('Depoda ≈ ' + fmt(event.litres, 1) + ' L olarak işaretlendi');
+  }
+
+  $('fGauge').onclick = () => openDial($('fDial').hidden);
+  $('dialNo').onclick = () => openDial(false);
+  $('dialYes').onclick = () => {
+    if (!dial.set) return;
+    const at = dialTo('at', 'deg', dial.deg);
+    levelRead(at * fuelData.cap, at);
+  };
+  $('dialType').onclick = () => {
+    const answer = prompt('Depoda kaç litre var? (1/4, 1/2 gibi kesir de olur)', '');
     if (answer === null) return;
     const litres = parseLevel(answer, fuelData.cap);
-    if (litres === null) {
-      flash('Anlaşılmadı: ' + answer, true);
-      return;
-    }
-    fuelEvent({ k: 'level', at: Date.now(), litres: Math.round(litres * 10) / 10 });
-    flash('Depoda ' + fmt(litres, 1) + ' L olarak işaretlendi');
+    if (litres === null) flash('Anlaşılmadı: ' + answer, true);
+    else levelRead(litres);
   };
 
   /* The warning light, as the driver sees it: also a marker in the recording when one is open. */
